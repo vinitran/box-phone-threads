@@ -1,11 +1,30 @@
 import Foundation
 
-/// Two three-hour windows share one phone; an inactive account's four-hour rest
-/// keeps running. Short pauses within a window do not trigger expensive user switches.
+/// Two or more profiles share one phone in three-hour windows; an inactive account's four-hour
+/// rest keeps running. Short pauses within a window do not trigger expensive user switches.
+/// The phone goes to the profile that has waited longest, so every profile gets its turn.
 @MainActor
 enum ROMProfileAlternation {
     struct SelectionError: LocalizedError {
-        var errorDescription: String? { "Chế độ theo ca nghỉ cần đúng hai profile có proxy riêng." }
+        var errorDescription: String? { "Chế độ theo ca nghỉ cần ít nhất hai profile, mỗi profile có proxy riêng." }
+    }
+
+    struct AllDisabled: LocalizedError, ThreadsLoopStop {
+        let reasons: [String]
+        var errorDescription: String? {
+            "Mọi profile đã chọn đều bị tắt sau \(ROMProfileSchedule.failuresBeforeDisable) lần lỗi liên tiếp. "
+                + reasons.joined(separator: " · ")
+        }
+    }
+
+    /// Two different profiles failing back to back points at the phone or its network, not one account.
+    struct RepeatedFailures: LocalizedError, ThreadsLoopStop {
+        let first: String
+        let second: String
+        var errorDescription: String? {
+            "Hai profile khác nhau lỗi liên tiếp nên có thể điện thoại hoặc mạng đang có vấn đề; đã dừng cả luồng. "
+                + "\(first) · \(second)"
+        }
     }
 
     static func run(
@@ -14,6 +33,10 @@ enum ROMProfileAlternation {
         runWindow: @escaping @MainActor (ROMProfile, ThreadsLoop.State) async throws -> Void,
         stopSession: @escaping @MainActor @Sendable (ROMProfile) async -> Bool,
         event: @escaping @MainActor (ROMProfileRotation.Status) -> Void,
+        store: ROMProfileSchedule.Store = .memory,
+        classify: @escaping @MainActor (Error) -> ROMProfileSchedule.FailureScope = { _ in .device },
+        schedule: @escaping @MainActor ([ROMProfileSchedule.Entry]) -> Void = { _ in },
+        notice: @escaping @MainActor (ROMProfile, String) -> Void = { _, _ in },
         now: @escaping @MainActor () -> Date = { Date() },
         uptime: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         sleepUntil: @escaping @MainActor (Date) async throws -> Void = { until in
@@ -23,38 +46,132 @@ enum ROMProfileAlternation {
             try Task.checkCancellation()
         }
     ) async throws {
-        guard profiles.count == 2 else { throw SelectionError() }
+        guard profiles.count >= 2 else { throw SelectionError() }
         let targets = try ROMProfileRotation.ordered(profiles, startingAt: id)
-        let states = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, ThreadsLoop.State()) })
+        var records: [String: ROMProfileSchedule.Record] = [:]
+        var states: [String: ThreadsLoop.State] = [:]
+        var activeID: String?
+        var preparingID: String?
+
+        func publish() {
+            let today = ROMProfileSchedule.dayKey(now())
+            schedule(targets.map { profile in
+                let record = records[profile.id]!, state = states[profile.id]!, health = record.health
+                let phase: ROMProfileSchedule.Entry.Phase
+                if health.disabled { phase = .disabled }
+                else if preparingID == profile.id { phase = .preparing }
+                else if activeID == profile.id { phase = .active }
+                else if let retry = health.retryAt, retry > now() { phase = .retrying(at: retry) }
+                else if let rest = state.restUntil, rest > now() { phase = .resting(until: rest) }
+                else { phase = .ready }
+                return .init(id: profile.id, name: profile.name, userID: profile.userID, phase: phase, cycle: state.cycle,
+                             counts: state.counts, commentsToday: record.day == today ? record.commentsToday : 0, health: health)
+            })
+        }
+        func save(_ profile: ROMProfile) {
+            store.save(profile.id, records[profile.id]!)
+            publish()
+        }
+        for profile in targets {
+            let record = store.load(profile.id) ?? ROMProfileSchedule.Record()
+            let state = ThreadsLoop.State(record.state)
+            records[profile.id] = record
+            states[profile.id] = state
+            state.onChange = { [weak state] in
+                guard let state else { return }
+                records[profile.id] = ROMProfileSchedule.counting(records[profile.id]!, newState: state.snapshot, at: now())
+                save(profile)
+            }
+        }
+        publish()
+        defer { for state in states.values { state.onChange = nil } } // Each closure holds `states`.
+
         var currentID = id
         var preparation: TimeInterval = 180 // Conservative initial estimate, then measured + 30s margin.
         var lastFinished: String?
-        func ready(_ profile: ROMProfile) -> Date { states[profile.id]!.restUntil ?? .distantPast }
+        var lastFailure: (id: String, reason: String)?
+        func ready(_ profile: ROMProfile) -> Date {
+            let health = records[profile.id]!.health
+            return max(states[profile.id]!.restUntil ?? .distantPast, health.retryAt ?? .distantPast)
+        }
         func close(_ profile: ROMProfile) async throws {
             let closed = await Task.detached { @MainActor in await stopSession(profile) }.value
             guard closed else { throw ROMProfileRotation.RotationError.couldNotStop }
         }
         while true {
             try Task.checkCancellation()
-            // Prefer the other account after a window; if both are resting, select the
-            // earliest ready one and leave the physical phone alone until preparation is due.
-            let eligible = targets.filter { ready($0) <= now() }
-            let target = eligible.first(where: { $0.id != lastFinished }) ?? eligible.first
-                ?? targets.min(by: { ready($0) < ready($1) })!
-            let next = targets.first { $0.id != target.id }!
+            // Turning a profile back on rewrites its saved health; pick that up without restarting.
+            for profile in targets where records[profile.id]!.health.disabled {
+                if let saved = store.load(profile.id)?.health, !saved.disabled {
+                    records[profile.id]!.health = saved
+                    publish()
+                }
+            }
+            let usable = targets.filter { !records[$0.id]!.health.disabled }
+            guard !usable.isEmpty else {
+                throw AllDisabled(reasons: targets.map { "\($0.name): \(records[$0.id]!.health.reason ?? "lỗi")" })
+            }
+            // Prefer whoever has waited longest after a window; if all are resting or locked, take the
+            // earliest ready one and leave the physical phone alone until its preparation is due.
+            let eligible = usable.filter { ready($0) <= now() }
+            let target = eligible.filter { $0.id != lastFinished }.min(by: { ready($0) < ready($1) })
+                ?? eligible.first ?? usable.min(by: { ready($0) < ready($1) })!
+            let next = usable.filter { $0.id != target.id }.min(by: { ready($0) < ready($1) }) ?? target
             let changesUser = currentID != target.id
             let prepareAt = ready(target).addingTimeInterval(-(changesUser ? preparation : 0))
             if now() < prepareAt {
                 let current = targets.first { $0.id == currentID } ?? target
                 event(.init(profile: current, next: target, switchAt: nil, mode: .restWindows,
                             wakeAt: prepareAt, preparationSeconds: preparation))
+                publish()
                 try await sleepUntil(prepareAt)
                 continue // Recalculate after sleep/wake or a clock correction.
             }
             event(.init(profile: target, next: next, switchAt: nil, mode: .restWindows,
                         preparationSeconds: preparation))
+            preparingID = target.id
+            publish()
             let began = uptime()
-            try await prepare(target)
+            do {
+                try await prepare(target)
+            } catch {
+                preparingID = nil
+                if error is CancellationError || Task.isCancelled || classify(error) != .profile {
+                    publish()
+                    throw error
+                }
+                // The switch may or may not have happened. Make sure nothing runs for this account,
+                // lock only this profile, and let the next one take the phone.
+                currentID = nil
+                try await close(target)
+                var health = records[target.id]!.health
+                health.failures += 1
+                health.reason = error.localizedDescription
+                if health.failures >= ROMProfileSchedule.failuresBeforeDisable {
+                    health.disabled = true
+                    health.retryAt = nil
+                } else {
+                    health.retryAt = now().addingTimeInterval(ROMProfileSchedule.retrySeconds)
+                }
+                records[target.id]!.health = health
+                save(target)
+                notice(target, health.disabled
+                       ? "\(target.name) lỗi \(health.failures) lần liên tiếp nên đã tắt: \(error.localizedDescription)"
+                       : "\(target.name) tạm khóa đến \(ROMProfileSchedule.Entry.time(health.retryAt!)): \(error.localizedDescription)")
+                if let lastFailure, lastFailure.id != target.id {
+                    let other = targets.first { $0.id == lastFailure.id }?.name ?? "Profile khác"
+                    throw RepeatedFailures(first: "\(other): \(lastFailure.reason)",
+                                           second: "\(target.name): \(error.localizedDescription)")
+                }
+                lastFailure = (target.id, error.localizedDescription)
+                continue
+            }
+            preparingID = nil
+            lastFailure = nil
+            if records[target.id]!.health != ROMProfileSchedule.Health() {
+                records[target.id]!.health = ROMProfileSchedule.Health()
+                save(target)
+            }
             if changesUser { preparation = max(preparation, max(0, uptime() - began) + 30) }
             currentID = target.id
             try Task.checkCancellation()
@@ -62,6 +179,7 @@ enum ROMProfileAlternation {
             if now() < ready(target) {
                 event(.init(profile: target, next: target, switchAt: nil, mode: .restWindows,
                             wakeAt: ready(target), preparationSeconds: preparation))
+                publish()
                 try await sleepUntil(ready(target))
                 try Task.checkCancellation()
             }
@@ -69,6 +187,9 @@ enum ROMProfileAlternation {
             event(.init(profile: target, next: next,
                         switchAt: now().addingTimeInterval(TimeInterval(ThreadsLoop.activeSeconds)),
                         mode: .restWindows, preparationSeconds: preparation))
+            activeID = target.id
+            publish()
+            defer { activeID = nil }
             do {
                 try await runWindow(target, state)
                 throw ROMProfileRotation.RotationError.workerStopped
@@ -83,6 +204,8 @@ enum ROMProfileAlternation {
                 try? await close(target)
                 throw error
             }
+            activeID = nil
+            publish()
         }
     }
 }

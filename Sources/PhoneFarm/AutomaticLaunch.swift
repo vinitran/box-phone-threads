@@ -1,19 +1,24 @@
 import Foundation
 
-/// Explicit, one-time CLI launch of the same runner as the two-profile button.
+/// Explicit, one-time CLI launch of the same runner as the rest-window button.
 /// The app password is accepted only on stdin, never in arguments or saved preferences.
 struct AutomaticLaunchRequest: Equatable {
+    static let maxProfiles = 16
     let serial: String
     let users: [Int]
     struct Invalid: LocalizedError {
-        var errorDescription: String? { "Dùng --run-two-profiles SERIAL USER_A USER_B; mật khẩu mở app gửi riêng qua stdin." }
+        var errorDescription: String? {
+            "Dùng --run-profiles SERIAL USER_A USER_B [USER_C …] (hoặc --run-two-profiles SERIAL USER_A USER_B); mật khẩu mở app gửi riêng qua stdin."
+        }
     }
     static func parse(_ arguments: [String]) throws -> Self? {
-        guard arguments.first == "--run-two-profiles" else { return nil }
-        guard arguments.count == 4,
+        guard let flag = arguments.first, flag == "--run-two-profiles" || flag == "--run-profiles" else { return nil }
+        let users = arguments.dropFirst(2).compactMap { Int($0) }.filter { $0 >= 0 }
+        guard arguments.count >= 4,
+              flag == "--run-profiles" || arguments.count == 4,
               arguments[1].range(of: #"^[A-Za-z0-9_.:-]{1,128}$"#, options: .regularExpression) != nil,
-              let a = Int(arguments[2]), let b = Int(arguments[3]), a >= 0, b >= 0, a != b else { throw Invalid() }
-        return .init(serial: arguments[1], users: [a, b])
+              users.count == arguments.count - 2, users.count <= maxProfiles, Set(users).count == users.count else { throw Invalid() }
+        return .init(serial: arguments[1], users: users)
     }
 }
 
@@ -32,6 +37,7 @@ enum AutomaticLaunch {
             "activeUser": device.flatMap { manager.romProfiles[$0.id]?.activeUser } ?? -1,
             "running": device.map { manager.runningThreads.contains($0.id) } ?? false,
             "progress": device.flatMap { manager.activities[$0.id]?.progress.message } ?? "",
+            "profiles": device.flatMap { manager.profileSchedules[$0.id] }.map { $0.map(\.json) } ?? [],
             "updatedAt": ISO8601DateFormatter().string(from: Date())
         ]
         do {
@@ -53,9 +59,9 @@ enum AutomaticLaunch {
                     if let list = manager.romProfiles[device.id], manager.romVerified.contains(device.id),
                        manager.romErrors[device.id] == nil, !manager.romNeedsReconcile.contains(device.id) {
                         let targets = list.profiles.filter { request.users.contains($0.userID) }
-                        guard targets.count == 2 else { throw AutomaticLaunchRequest.Invalid() }
+                        guard targets.count == request.users.count else { throw AutomaticLaunchRequest.Invalid() }
                         _ = try ROMProfileRotation.ordered(targets, startingAt: list.active?.id)
-                        manager.runRotatingThreads(device, profileIDs: Set(targets.map(\.id)), mode: .restWindows)
+                        manager.runRotatingThreads(device, profileIDs: Set(targets.map(\.id)), mode: .restWindows, resetHealth: false)
                         started = manager.runningThreads.contains(device.id)
                         break
                     }

@@ -1,6 +1,6 @@
 import Foundation
 
-/// The Linux build has no window: it runs one `--run-two-profiles` request, the same runner the
+/// The Linux build has no window: it runs one `--run-profiles` request, the same runner the
 /// Mac app starts from the CLI, and exits when it ends. SIGINT/SIGTERM stop the run cleanly.
 @MainActor
 enum HeadlessRunner {
@@ -8,7 +8,7 @@ enum HeadlessRunner {
 
     static let usage = """
         Phone Farm (headless) chỉ chạy một lượt tự động:
-          echo "<mật khẩu mở app>" | PhoneFarm --run-two-profiles SERIAL USER_A USER_B
+          echo "<mật khẩu mở app>" | PhoneFarm --run-profiles SERIAL USER_A USER_B [USER_C …]
           PhoneFarm --encrypt-threads-key [file-ra]
         Trạng thái ghi tại: \(AutomaticLaunch.statusURL.path)
 

@@ -7,7 +7,7 @@ enum ROMProfileRotation {
     enum Mode: String, CaseIterable, Identifiable {
         case restWindows, fiveMinutes
         var id: Self { self }
-        var title: String { self == .restWindows ? "Hai profile · theo ca nghỉ" : "Đổi mỗi 5 phút" }
+        var title: String { self == .restWindows ? "Nhiều profile · theo ca nghỉ" : "Đổi mỗi 5 phút" }
     }
 
     struct Status {

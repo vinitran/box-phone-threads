@@ -15,6 +15,8 @@ final class DeviceManager: ObservableObject {
     @Published private(set) var runningThreads: Set<String> = []
     @Published private(set) var stoppingThreads: Set<String> = []
     @Published private(set) var profileRotation: [String: ROMProfileRotation.Status] = [:]
+    /// Per-profile table of the rest-window runner: who is active, resting, locked or turned off.
+    @Published private(set) var profileSchedules: [String: [ROMProfileSchedule.Entry]] = [:]
     @Published private(set) var installingAPK: Set<String> = []
     @Published private(set) var updatingProfile: Set<String> = []
     /// Identity files read from each phone (/sdcard/PhoneFarm/device.json), kept while offline.
@@ -711,6 +713,7 @@ final class DeviceManager: ObservableObject {
         runningThreads.remove(device.id)
         nextThreadsRun.removeValue(forKey: device.id)
         profileRotation.removeValue(forKey: device.id)
+        profileSchedules.removeValue(forKey: device.id)
     }
 
     private func runThreadsLoopBody(_ device: AndroidDevice, state: ThreadsLoop.State? = nil, yieldAtCycleRest: Bool = false) async throws {
@@ -1105,12 +1108,15 @@ extension DeviceManager {
 }
 
 extension DeviceManager {
-    func runRotatingThreads(_ device: AndroidDevice, profileIDs: Set<String>, mode: ROMProfileRotation.Mode = .restWindows) {
+    /// `resetHealth`: starting from the app counts as turning the chosen profiles back on. The headless
+    /// launcher keeps saved lockouts so a restart loop cannot keep retrying a broken profile.
+    func runRotatingThreads(_ device: AndroidDevice, profileIDs: Set<String>, mode: ROMProfileRotation.Mode = .restWindows,
+                            resetHealth: Bool = true) {
         guard romCanMutate(device), romDevices.contains(device.id), !romNeedsReconcile.contains(device.id),
               let list = romProfiles[device.id] else { return }
         let selected = list.profiles.filter { profileIDs.contains($0.id) }
         do {
-            if mode == .restWindows, selected.count != 2 { throw ROMProfileAlternation.SelectionError() }
+            if mode == .restWindows, selected.count < 2 { throw ROMProfileAlternation.SelectionError() }
             _ = try ROMProfileRotation.ordered(selected, startingAt: list.active?.id)
         }
         catch { actionError = ActionError(title: "Chưa chạy được luân phiên profile", details: error.localizedDescription); return }
@@ -1145,8 +1151,24 @@ extension DeviceManager {
                     }
                 }
                 if mode == .restWindows {
+                    let store = self.storage.map { ROMProfileSchedule.Store.sqlite($0, serial: device.serial) } ?? .memory
+                    if resetHealth {
+                        for profile in selected {
+                            guard var record = store.load(profile.id), record.health != ROMProfileSchedule.Health() else { continue }
+                            record.health = ROMProfileSchedule.Health()
+                            store.save(profile.id, record)
+                        }
+                    }
                     try await ROMProfileAlternation.run(profiles: selected, startingAt: list.active?.id,
-                        prepare: prepare, runWindow: runWindow, stopSession: stopSession, event: event)
+                        prepare: prepare, runWindow: runWindow, stopSession: stopSession, event: event,
+                        store: store, classify: Self.failureScope,
+                        schedule: { entries in self.profileSchedules[device.id] = entries },
+                        notice: { profile, message in
+                            DiagnosticLog.record("Tạm khóa profile", reason: message, raw: "User \(profile.userID) · \(profile.id)",
+                                                 serial: device.serial)
+                            self.updateThreadsActivity(device, progress: DeviceProgress(message: message + " · chuyển sang profile khác"),
+                                                       hasIssue: true)
+                        })
                 } else {
                     try await ROMProfileRotation.run(profiles: selected, startingAt: list.active?.id, prepare: prepare,
                         runSession: { profile, _ in
@@ -1163,6 +1185,38 @@ extension DeviceManager {
                 updateThreadsActivity(device, progress: DeviceProgress(message: message + (closed ? "" : " Chưa đóng được Threads.")),
                                       hasIssue: !Task.isCancelled || !closed)
             }
+        }
+    }
+
+    /// A profile that cannot run (its proxy, its apps, its keyboard) is locked alone; anything about the
+    /// phone, the ROM engine or an unknown result stops every profile, as before.
+    static func failureScope(_ error: Error) -> ROMProfileSchedule.FailureScope {
+        if error is ProfileNotReady { return .profile }
+        switch error as? ROMError {
+        case .invalidProxy, .proxyRequired, .proxyTestFailed, .duplicateProxy, .proxyAuthentication, .notProtected: return .profile
+        default: return .device
+        }
+    }
+
+    /// Something only this profile lacks: an app, a signed-in keyboard setup.
+    struct ProfileNotReady: LocalizedError {
+        let errorDescription: String?
+    }
+
+    func scheduledHealth(_ device: AndroidDevice, profileID: String) -> ROMProfileSchedule.Health? {
+        storage.flatMap { ROMProfileSchedule.Store.sqlite($0, serial: device.serial).load(profileID)?.health }
+    }
+
+    /// Lets the runner use a profile it turned off, from its next turn.
+    func enableScheduledProfile(_ device: AndroidDevice, profileID: String) {
+        guard let storage else { return }
+        let store = ROMProfileSchedule.Store.sqlite(storage, serial: device.serial)
+        var record = store.load(profileID) ?? ROMProfileSchedule.Record()
+        record.health = ROMProfileSchedule.Health()
+        store.save(profileID, record)
+        if let index = profileSchedules[device.id]?.firstIndex(where: { $0.id == profileID }), let old = profileSchedules[device.id]?[index] {
+            profileSchedules[device.id]?[index] = .init(id: old.id, name: old.name, userID: old.userID, phase: .ready, cycle: old.cycle,
+                                                        counts: old.counts, commentsToday: old.commentsToday, health: record.health)
         }
     }
 
@@ -1191,13 +1245,19 @@ extension DeviceManager {
             }
             try await verifyROMNetwork(device, client: client)
             guard romProfiles[device.id]?.active?.id == target.id else { throw ROMError.wrongProfile }
-            try await GboardSetup.ensure(adb: adb, serial: device.serial) { message in
-                self.updateThreadsActivity(device, progress: DeviceProgress(message: message))
+            do {
+                try await GboardSetup.ensure(adb: adb, serial: device.serial) { message in
+                    self.updateThreadsActivity(device, progress: DeviceProgress(message: message))
+                }
+            } catch let error as ROMError {
+                throw error
+            } catch {
+                throw ProfileNotReady(errorDescription: "\(target.name): chưa cấu hình được Gboard. \(error.localizedDescription)")
             }
             await refreshInstalledApps(device)
             guard hasRequiredApps(device) else {
                 let missing = missingApps[device.id]?.map(\.name).joined(separator: ", ") ?? "chưa kiểm tra được ứng dụng"
-                throw ThreadsLaunchError(errorDescription: "\(target.name) chưa sẵn sàng: thiếu \(missing). Cài và đăng nhập Threads trong profile này trước.")
+                throw ProfileNotReady(errorDescription: "\(target.name) chưa sẵn sàng: thiếu \(missing). Cài và đăng nhập Threads trong profile này trước.")
             }
         } catch {
             if error as? ROMError == .resultUnknown || error as? ROMError == .invalidResponse { romNeedsReconcile.insert(device.id) }

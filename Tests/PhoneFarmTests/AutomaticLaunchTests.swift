@@ -15,4 +15,18 @@ final class AutomaticLaunchTests: XCTestCase {
             ["--run-two-profiles", "test-device", "16"]
         ] { XCTAssertThrowsError(try AutomaticLaunchRequest.parse(args)) }
     }
+
+    func testRunProfilesAcceptsTwoOrMoreDistinctUsers() throws {
+        XCTAssertEqual(try AutomaticLaunchRequest.parse(["--run-profiles", "test-device", "16", "17", "18"]),
+                       AutomaticLaunchRequest(serial: "test-device", users: [16, 17, 18]))
+        XCTAssertEqual(try AutomaticLaunchRequest.parse(["--run-profiles", "test-device", "16", "17"])?.users, [16, 17])
+        for args in [
+            ["--run-profiles", "test-device", "16"],
+            ["--run-profiles", "test-device", "16", "17", "16"],
+            ["--run-profiles", "test-device", "16", "17", "x"],
+            ["--run-profiles", "test-device", "16", "-17"],
+            ["--run-profiles", "bad;command", "16", "17"],
+            ["--run-profiles", "test-device"] + (0...AutomaticLaunchRequest.maxProfiles).map(String.init)
+        ] { XCTAssertThrowsError(try AutomaticLaunchRequest.parse(args)) }
+    }
 }

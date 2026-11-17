@@ -61,7 +61,7 @@ struct ROMProfilesSheet: View {
                         Button("Tạo profile mới…", systemImage: "plus") {
                             creating = true; selectedID = nil; clearProxy(); account = ""; profileName = ""; inputError = nil
                         }.disabled(!canMutate || list.profiles.count >= list.maxProfiles)
-                        Button("Chạy 2 profile theo ca nghỉ…") { rotationMode = .restWindows }
+                        Button("Chạy nhiều profile theo ca nghỉ…") { rotationMode = .restWindows }
                             .buttonStyle(.borderedProminent).disabled(!manager.romCanMutate(device))
                         Button("Đổi profile mỗi 5 phút…") { rotationMode = .fiveMinutes }
                             .disabled(!manager.romCanMutate(device))

@@ -18,13 +18,13 @@ struct ROMProfileRotationSheet: View {
 
     private var profiles: [ROMProfile] { manager.romProfiles[device.id]?.profiles ?? [] }
     private var validSelection: Bool {
-        (mode != .restWindows || selected.count == 2)
+        selected.count >= 2
             && (try? ROMProfileRotation.ordered(profiles.filter { selected.contains($0.id) }, startingAt: nil)) != nil
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(fixedMode == .restWindows ? "Chạy 2 profile theo ca nghỉ" : fixedMode == .fiveMinutes ? "Đổi profile mỗi 5 phút" : "Tự động đổi profile")
+            Text(fixedMode == .restWindows ? "Chạy nhiều profile theo ca nghỉ" : fixedMode == .fiveMinutes ? "Đổi profile mỗi 5 phút" : "Tự động đổi profile")
                 .font(.title2.weight(.semibold))
             if fixedMode == nil {
                 Picker("Kịch bản", selection: $mode) {
@@ -34,7 +34,7 @@ struct ROMProfileRotationSheet: View {
             Text("Dùng cùng logic Chạy Threads: lịch 5 lượt giới thiệu trong 3 giờ, xen kẽ 1–2 reply thông thường rồi nghỉ 4 giờ. Mỗi profile chỉ thực hiện lượt khi đang hoạt động; lịch được giữ khi chuyển qua lại.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Text(mode == .restWindows
-                 ? "A chạy khung 3 giờ rồi nghỉ 4 giờ; B dùng thời gian A nghỉ để chạy khung 3 giờ riêng. Không đổi ở các khoảng chờ ngắn giữa comment. Nếu cả hai còn nghỉ thì giữ nguyên máy; đo thời gian chuyển để chuẩn bị sớm cho ca tiếp theo."
+                 ? "Mỗi profile chạy khung 3 giờ rồi nghỉ 4 giờ; máy chuyển cho profile đã chờ lâu nhất. Không đổi ở các khoảng chờ ngắn giữa comment. Nếu mọi profile còn nghỉ thì giữ nguyên máy; đo thời gian chuyển để chuẩn bị sớm cho ca tiếp theo. Lịch được lưu lại nên tắt app hay khởi động lại máy vẫn chạy tiếp đúng giờ nghỉ."
                  : "Hết 5 phút sẽ ngắt lượt đang chạy, đóng Threads rồi chuyển sang profile tiếp theo và lặp lại. Thời gian sao lưu/chuyển profile không tính vào 5 phút chạy.")
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
             ScrollView {
@@ -47,17 +47,25 @@ struct ROMProfileRotationSheet: View {
                                 Text("\(profile.name) · User \(profile.userID)").fontWeight(.medium)
                                 Text(profile.canRotate ? profile.proxy?.address ?? "" : profile.isDeleting ? "Đang xoá" : "Cần profile riêng với proxy ép tuyến")
                                     .font(.caption).foregroundStyle(profile.canRotate ? Color.secondary : Color.orange)
+                                if mode == .restWindows, let health = manager.scheduledHealth(device, profileID: profile.id), health.failures > 0 {
+                                    Text((health.disabled ? "Đã tắt sau \(health.failures) lần lỗi" : "Đang tạm khóa sau \(health.failures) lần lỗi")
+                                         + " · chạy lại sẽ bật lại. \(health.reason ?? "")")
+                                        .font(.caption).foregroundStyle(Color.orange).lineLimit(2)
+                                }
                             }
                         }.disabled(!profile.canRotate)
                     }
                 }.padding(4)
             }.frame(minHeight: 150, maxHeight: 270)
-            Text((mode == .restWindows ? "Chọn đúng 2 profile. " : "Chọn ít nhất 2 profile. ") + "Cài Gboard/Threads/Instagram và đăng nhập tài khoản riêng trước. Mỗi profile cần proxy riêng, kể cả Owner. Nếu profile chưa sẵn sàng hoặc proxy lỗi, luồng dừng và báo profile cần kiểm tra.")
+            Text("Chọn ít nhất 2 profile. Cài Gboard/Threads/Instagram và đăng nhập tài khoản riêng trước. Mỗi profile cần proxy riêng, kể cả Owner. "
+                 + (mode == .restWindows
+                    ? "Profile lỗi proxy, thiếu app hoặc Gboard bị tạm khóa 1 giờ rồi thử lại, lỗi 3 lần liên tiếp thì tắt; các profile khác vẫn chạy. Hai profile khác nhau lỗi liên tiếp, hoặc lỗi của máy, thì dừng cả luồng."
+                    : "Nếu profile chưa sẵn sàng hoặc proxy lỗi, luồng dừng và báo profile cần kiểm tra."))
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button("Đóng") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
-                Button(mode == .restWindows ? "Chạy 2 profile theo ca nghỉ" : "Chạy luân phiên \(selected.count) profile") {
+                Button(mode == .restWindows ? "Chạy \(selected.count) profile theo ca nghỉ" : "Chạy luân phiên \(selected.count) profile") {
                     manager.runRotatingThreads(device, profileIDs: selected, mode: mode)
                     if manager.runningThreads.contains(device.id) { dismiss() }
                 }.buttonStyle(.borderedProminent)
@@ -68,7 +76,7 @@ struct ROMProfileRotationSheet: View {
             await manager.refreshROMProfiles(device)
             let eligible = profiles.filter(\.canRotate)
             let ordered = (try? ROMProfileRotation.ordered(eligible, startingAt: manager.romProfiles[device.id]?.active?.id)) ?? eligible
-            selected = Set((mode == .restWindows ? Array(ordered.prefix(2)) : ordered).map(\.id))
+            selected = Set(ordered.map(\.id))
         }
     }
 }

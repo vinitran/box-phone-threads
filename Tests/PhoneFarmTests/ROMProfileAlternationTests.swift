@@ -154,7 +154,8 @@ final class ROMProfileAlternationTests: XCTestCase {
     func testBadSelectionOrProxyFailsBeforePreparation() async throws {
         let a = profile(10), b = profile(11)
         var missing = b; missing = ROMProfile(id: b.id, userId: b.userID, name: b.name, proxy: nil)
-        for selection in [[a], [a, b, profile(12)], [a, a], [a, missing]] {
+        // Three or more profiles are valid now; one, a duplicate or a missing proxy is not.
+        for selection in [[a], [a, a], [a, missing], [a, b, missing]] {
             do {
                 try await ROMProfileAlternation.run(profiles: selection, startingAt: nil,
                     prepare: { _ in XCTFail("Invalid targets cannot activate") }, runWindow: { _, _ in XCTFail() },

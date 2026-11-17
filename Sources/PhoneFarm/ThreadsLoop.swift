@@ -15,13 +15,13 @@ enum ThreadsLoop {
     /// This many slots in a row failing every retry ends the 3-hour window early; the next cycle starts as usual.
     nonisolated static let failedSlotsBeforeRest = 3
 
-    struct Slot: Equatable {
+    struct Slot: Equatable, Codable {
         let kind: ThreadsCommentKind
         let offset: Int
         let promotionNumber: Int
     }
 
-    struct Counts: Equatable {
+    struct Counts: Equatable, Codable {
         var promotions = 0
         var ordinary = 0
         var total: Int { promotions + ordinary }
@@ -59,21 +59,53 @@ enum ThreadsLoop {
     struct SliceEnded: Error, ThreadsLoopStop {}
     struct CycleRest: Error { let until: Date }
 
-    /// Kept per account while a runner visits other profiles.
+    /// Kept per account while a runner visits other profiles. `onChange` runs after every change,
+    /// so a runner can save it (SQLite) and resume after a crash or restart without sending a
+    /// claimed slot again or cutting the four-hour rest short.
     final class State {
-        var cycle = 1
-        var start: Date?
-        var slots: [Slot] = []
-        var nextSlot = 0
-        var counts = Counts()
-        var earliestNext = Date.distantPast
-        var failedSlots = 0
-        var graceEnd: Date?
-        var restUntil: Date?
+        var cycle = 1 { didSet { onChange?() } }
+        var start: Date? { didSet { onChange?() } }
+        var slots: [Slot] = [] { didSet { onChange?() } }
+        var nextSlot = 0 { didSet { onChange?() } }
+        var counts = Counts() { didSet { onChange?() } }
+        var earliestNext = Date.distantPast { didSet { onChange?() } }
+        var failedSlots = 0 { didSet { onChange?() } }
+        var graceEnd: Date? { didSet { onChange?() } }
+        var restUntil: Date? { didSet { onChange?() } }
+        var onChange: (() -> Void)?
+
+        struct Snapshot: Codable, Equatable {
+            var cycle = 1
+            var start: Date?
+            var slots: [Slot] = []
+            var nextSlot = 0
+            var counts = Counts()
+            var earliestNext = Date.distantPast
+            var failedSlots = 0
+            var graceEnd: Date?
+            var restUntil: Date?
+        }
+
+        init() {}
+
+        init(_ snapshot: Snapshot) {
+            cycle = snapshot.cycle; start = snapshot.start; slots = snapshot.slots
+            nextSlot = min(max(0, snapshot.nextSlot), snapshot.slots.count); counts = snapshot.counts
+            earliestNext = snapshot.earliestNext; failedSlots = snapshot.failedSlots
+            graceEnd = snapshot.graceEnd; restUntil = snapshot.restUntil
+            // A saved window without its plan cannot resume safely; start a new one.
+            if start != nil && slots.isEmpty { start = nil }
+        }
+
+        var snapshot: Snapshot {
+            Snapshot(cycle: cycle, start: start, slots: slots, nextSlot: nextSlot, counts: counts, earliestNext: earliestNext,
+                     failedSlots: failedSlots, graceEnd: graceEnd, restUntil: restUntil)
+        }
 
         func beginIfNeeded(at date: Date, plan: () -> [Slot]) {
             guard start == nil else { return }
-            start = date; slots = plan(); earliestNext = date
+            // Plan and slots first: a save between these writes must never hold a start without a plan.
+            slots = plan(); earliestNext = date; start = date
         }
     }
 
@@ -213,7 +245,10 @@ enum ThreadsLoop {
                 event(.finishingWindow(cycle: cycle, counts: state.counts, until: deadline))
                 try await wait(until: deadline)
             }
-            state.restUntil = now().addingTimeInterval(TimeInterval(cycleRestSeconds))
+            // Rest starts now, as before. Only a saved window resumed after its whole rest would
+            // already have passed counts from its deadline, so a stale window does not block for 4 more hours.
+            let stale = now() > deadline.addingTimeInterval(TimeInterval(cycleRestSeconds))
+            state.restUntil = (stale ? deadline : now()).addingTimeInterval(TimeInterval(cycleRestSeconds))
         }
     }
 }

@@ -482,10 +482,13 @@ private struct DeviceCard: View {
                         }
                     }.font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
+                if let entries = manager.profileSchedules[device.id], !entries.isEmpty {
+                    profileScheduleTable(entries)
+                }
             } else if manager.romDevices.contains(device.id) {
-                Button("Chạy 2 profile theo ca nghỉ…") { rotationMode = .restWindows }
+                Button("Chạy nhiều profile theo ca nghỉ…") { rotationMode = .restWindows }
                     .buttonStyle(.borderedProminent).disabled(!canUse || isRunning || !manager.romCanMutate(device))
-                    .help("Chọn hai profile: A chạy khung 3 giờ rồi B chạy trong lúc A nghỉ 4 giờ. Tự tính thời gian chuyển để chuẩn bị ca tiếp theo.")
+                    .help("Chọn từ hai profile trở lên: mỗi profile chạy khung 3 giờ rồi nghỉ 4 giờ, profile khác dùng máy trong lúc đó. Profile lỗi bị tạm khóa riêng.")
                 Button("Đổi profile mỗi 5 phút…") { rotationMode = .fiveMinutes }
                     .buttonStyle(.bordered).disabled(!canUse || isRunning || !manager.romCanMutate(device))
             }
@@ -636,6 +639,55 @@ private struct DeviceCard: View {
         .accessibilityElement(children: .combine)
         // Fixed minimum height keeps every card in a row the same size.
         .frame(maxWidth: .infinity, minHeight: 54, alignment: .topLeading)
+    }
+
+    /// One line per profile of the rest-window runner: state, today's comments, and why it is locked.
+    private func profileScheduleTable(_ entries: [ROMProfileSchedule.Entry]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(entries) { entry in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: Self.scheduleIcon(entry.phase))
+                        .foregroundStyle(Self.scheduleColor(entry.phase))
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("\(entry.name) · User \(entry.userID) · \(entry.phaseLabel)").lineLimit(1)
+                        Text("Hôm nay \(entry.commentsToday) comment · chu kỳ \(entry.cycle): \(entry.counts.label)"
+                             + (entry.health.failures > 0 ? " · lỗi \(entry.health.failures)/\(ROMProfileSchedule.failuresBeforeDisable)" : ""))
+                            .foregroundStyle(.secondary).lineLimit(1)
+                        if let reason = entry.health.reason, entry.health.failures > 0 {
+                            Text(reason).foregroundStyle(.orange).lineLimit(2).help(reason)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if entry.phase == .disabled {
+                        Button("Bật lại") { manager.enableScheduledProfile(device, profileID: entry.id) }
+                            .buttonStyle(.bordered).controlSize(.mini)
+                    }
+                }
+            }
+        }
+        .font(.caption)
+        .padding(8)
+        .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    private static func scheduleIcon(_ phase: ROMProfileSchedule.Entry.Phase) -> String {
+        switch phase {
+        case .active: return "play.circle.fill"
+        case .preparing: return "arrow.triangle.2.circlepath"
+        case .ready: return "circle"
+        case .resting: return "moon.zzz"
+        case .retrying: return "exclamationmark.triangle.fill"
+        case .disabled: return "xmark.octagon.fill"
+        }
+    }
+
+    private static func scheduleColor(_ phase: ROMProfileSchedule.Entry.Phase) -> Color {
+        switch phase {
+        case .active, .preparing: return .green
+        case .ready, .resting: return .secondary
+        case .retrying: return .orange
+        case .disabled: return .red
+        }
     }
 
     private var proxyRow: some View {
