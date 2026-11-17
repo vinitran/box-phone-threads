@@ -1,5 +1,7 @@
 import Foundation
+#if canImport(OSLog)
 import OSLog
+#endif
 
 enum ThreadsComment {
     private static let logger = Logger(subsystem: "local.phonefarm.mac", category: "Threads")

@@ -1,3 +1,4 @@
+#if canImport(SwiftUI)
 import SwiftUI
 
 struct ProxySheet: View {
@@ -117,3 +118,4 @@ struct ProxySheet: View {
         }
     }
 }
+#endif

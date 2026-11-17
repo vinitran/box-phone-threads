@@ -1,5 +1,4 @@
 import Foundation
-import ImageIO
 
 struct ThreadsSettings: Codable, Equatable {
     var topics: String
@@ -21,7 +20,7 @@ struct ThreadsSettings: Codable, Equatable {
     }
 
     static func bundledPrompts() throws -> [ReplyPrompt] {
-        guard let resources = Bundle.main.resourceURL else { throw SettingsError("Không tìm thấy bộ prompt mặc định.") }
+        guard let resources = AppResources.directory else { throw SettingsError("Không tìm thấy bộ prompt mặc định.") }
         return try (1...10).map { index in
             let name = String(format: "prompt-bo-tu-%02d.txt", index)
             let file = resources.appendingPathComponent("ThreadsDefaults/prompts/" + name)
@@ -42,7 +41,7 @@ struct ThreadsSettings: Codable, Equatable {
     }
 
     @MainActor static func defaults() throws -> ThreadsSettings {
-        guard let resources = Bundle.main.resourceURL else { throw SettingsError("Không tìm thấy cấu hình mặc định.") }
+        guard let resources = AppResources.directory else { throw SettingsError("Không tìm thấy cấu hình mặc định.") }
         let source = resources.appendingPathComponent("ThreadsDefaults", isDirectory: true)
         let folder = PhoneFarmStore.databaseURL.deletingLastPathComponent().appendingPathComponent("threads-images", isDirectory: true)
         if !FileManager.default.fileExists(atPath: folder.path) {
@@ -84,7 +83,7 @@ struct ThreadsSettings: Codable, Equatable {
             throw SettingsError("Thư mục cần có app_store.png và ít nhất hai ảnh khác để đính kèm đủ ba ảnh.")
         }
         for file in files {
-            guard let image = CGImageSourceCreateWithURL(file as CFURL, nil), CGImageSourceGetCount(image) > 0 else {
+            guard ImageFile.isReadable(file) else {
                 throw SettingsError("Không đọc được ảnh \(file.lastPathComponent).")
             }
         }

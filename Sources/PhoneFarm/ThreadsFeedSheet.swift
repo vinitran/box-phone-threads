@@ -1,3 +1,4 @@
+#if canImport(SwiftUI)
 import SwiftUI
 
 struct ThreadsFeedSheet: View {
@@ -393,3 +394,4 @@ struct ThreadsFeedSheet: View {
     }
 
 }
+#endif

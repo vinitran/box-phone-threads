@@ -27,7 +27,7 @@ enum AutomaticLaunch {
         let device = manager.devices.first { $0.serial == request.serial }
         let object: [String: Any] = [
             "phase": phase, "pid": ProcessInfo.processInfo.processIdentifier,
-            "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
+            "version": AppResources.version,
             "serial": request.serial, "users": request.users, "mode": "restWindows",
             "activeUser": device.flatMap { manager.romProfiles[$0.id]?.activeUser } ?? -1,
             "running": device.map { manager.runningThreads.contains($0.id) } ?? false,

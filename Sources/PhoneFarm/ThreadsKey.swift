@@ -1,4 +1,8 @@
+#if canImport(Darwin)
 import Darwin
+#else
+import Glibc
+#endif
 import Foundation
 
 /// The AI key ships encrypted in the app bundle (`ai-key.enc.json`, from `Resources/`).
@@ -15,7 +19,7 @@ enum ThreadsKey {
         return key?.isEmpty == false ? key : nil
     }
 
-    static var encryptedFile: URL? { Bundle.main.url(forResource: fileName, withExtension: "json") }
+    static var encryptedFile: URL? { AppResources.url(fileName, ext: "json") }
 
     /// True when the app must ask for the password before showing anything.
     static var needsUnlock: Bool { environmentKey == nil && unlocked == nil && encryptedFile != nil }
@@ -73,9 +77,26 @@ enum ThreadsKey {
     }
 
     private static func prompt(_ text: String) -> String? {
+        #if canImport(Darwin)
         var buffer = [CChar](repeating: 0, count: 1_024)
         defer { buffer.withUnsafeMutableBufferPointer { memset_s($0.baseAddress, $0.count, 0, $0.count) } }
         guard readpassphrase(text, &buffer, buffer.count, 0) != nil else { return nil }
         return String(cString: buffer)
+        #else
+        // glibc has no readpassphrase: turn terminal echo off around a plain read instead.
+        FileHandle.standardError.write(Data(text.utf8))
+        var saved = termios()
+        let isTerminal = tcgetattr(STDIN_FILENO, &saved) == 0
+        if isTerminal {
+            var silent = saved
+            silent.c_lflag &= ~tcflag_t(ECHO)
+            tcsetattr(STDIN_FILENO, TCSAFLUSH, &silent)
+        }
+        defer {
+            if isTerminal { tcsetattr(STDIN_FILENO, TCSAFLUSH, &saved) }
+            FileHandle.standardError.write(Data("\n".utf8))
+        }
+        return readLine(strippingNewline: true)
+        #endif
     }
 }

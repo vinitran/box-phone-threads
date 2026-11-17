@@ -1,6 +1,8 @@
+#if canImport(ImageIO)
 import CoreGraphics
-import Foundation
 import ImageIO
+#endif
+import Foundation
 
 enum TypingError: LocalizedError {
     case unsupported(Character)
@@ -244,10 +246,13 @@ extension KeyboardContext {
     }
 }
 
+#if canImport(ImageIO)
+/// Screenshot of the keyboard for the manual typing sheet's preview (Mac only).
 struct KeyboardCapture {
     let context: KeyboardContext
     let image: CGImage
 }
+#endif
 
 struct KeyboardLayout {
     static let anchors: [Character] = ["q", "p", "a", "z", " ", ",", ".", "⇧"]
@@ -309,6 +314,7 @@ struct TelexTyping {
         return context
     }
 
+    #if canImport(ImageIO)
     func capture(context: KeyboardContext) async throws -> KeyboardCapture {
         let snapshot = try await command(["exec-out", "screencap", "-p"])
         guard let source = CGImageSourceCreateWithData(snapshot.data as CFData, nil),
@@ -319,6 +325,7 @@ struct TelexTyping {
         guard try await keyboardContext() == context else { throw TypingError.keyboardChanged }
         return KeyboardCapture(context: context, image: cropped)
     }
+    #endif
 
     func systemTaps(for keys: [Character], context: KeyboardContext) async throws -> [CGPoint]? {
         let points = (try? await readSystemKeys().points) ?? [:]

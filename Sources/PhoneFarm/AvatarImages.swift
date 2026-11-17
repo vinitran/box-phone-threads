@@ -1,5 +1,4 @@
 import Foundation
-import ImageIO
 
 /// Folder of avatar candidates on the Mac, used for random preview selection.
 @MainActor
@@ -12,7 +11,7 @@ enum AvatarImages {
     static var defaultFolder: URL {
         let folder = PhoneFarmStore.databaseURL.deletingLastPathComponent().appendingPathComponent("avatars", isDirectory: true)
         if !FileManager.default.fileExists(atPath: folder.path),
-           let bundled = Bundle.main.resourceURL?.appendingPathComponent("ThreadsDefaults/avatars", isDirectory: true),
+           let bundled = AppResources.directory?.appendingPathComponent("ThreadsDefaults/avatars", isDirectory: true),
            FileManager.default.fileExists(atPath: bundled.path) {
             try? FileManager.default.copyItem(at: bundled, to: folder)
         }
@@ -38,10 +37,7 @@ enum AvatarImages {
                                                                    options: [.skipsHiddenFiles])) ?? []
         return files.filter { extensions.contains($0.pathExtension.lowercased()) }
             .filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
-            .filter { file in
-                guard let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return false }
-                return CGImageSourceGetCount(source) > 0
-            }
+            .filter(ImageFile.isReadable)
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 

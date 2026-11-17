@@ -1,3 +1,4 @@
+#if canImport(SwiftUI)
 import SwiftUI
 
 struct ROMProfileRotationSheet: View {
@@ -71,3 +72,4 @@ struct ROMProfileRotationSheet: View {
         }
     }
 }
+#endif

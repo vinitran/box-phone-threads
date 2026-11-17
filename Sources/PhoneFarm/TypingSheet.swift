@@ -1,3 +1,4 @@
+#if canImport(SwiftUI)
 import SwiftUI
 
 struct TypingSheet: View {
@@ -207,3 +208,4 @@ struct TypingSheet: View {
         }
     }
 }
+#endif

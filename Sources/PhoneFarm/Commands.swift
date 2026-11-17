@@ -7,7 +7,8 @@ enum ToolPaths {
         let sdkDirectories: [String?] = [
             environment["ANDROID_HOME"],
             environment["ANDROID_SDK_ROOT"],
-            home.appendingPathComponent("Library/Android/sdk").path
+            home.appendingPathComponent("Library/Android/sdk").path,
+            home.appendingPathComponent("Android/Sdk").path
         ]
         let sdkPaths = sdkDirectories.compactMap { $0 }.map { $0 + "/platform-tools/adb" }
         return find("adb", override: "ADB", extraPaths: sdkPaths)
@@ -20,7 +21,7 @@ enum ToolPaths {
     private static func find(_ name: String, override: String, extraPaths: [String] = []) -> URL? {
         let environment = ProcessInfo.processInfo.environment
         let shellDirectories = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
-        let directories = shellDirectories + ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"]
+        let directories = shellDirectories + ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin", "/snap/bin"]
         let candidates = [environment[override]].compactMap { $0 }
             + directories.map { $0 + "/" + name } + extraPaths
         return candidates.first { $0.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: $0) }
@@ -106,7 +107,7 @@ enum AndroidAccessibility {
                      onProgress: (@Sendable (Progress) async -> Void)? = nil) async throws -> CommandResult {
         let session = try ROMRuntime.shared.session(serial)
         try await ROMRuntime.checkForeground(session, adb: adb, serial: serial)
-        guard let reader = readerURL ?? Bundle.main.url(forResource: "KeyboardReader", withExtension: "dex") else {
+        guard let reader = readerURL ?? AppResources.url("KeyboardReader", ext: "dex") else {
             throw CocoaError(.fileNoSuchFile)
         }
         let remotePath = "/data/local/tmp/phone-farm-\(UUID().uuidString).dex"

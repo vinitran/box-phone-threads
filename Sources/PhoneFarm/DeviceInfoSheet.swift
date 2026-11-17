@@ -1,3 +1,4 @@
+#if canImport(SwiftUI)
 import SwiftUI
 
 struct DeviceInfoSheet: View {
@@ -138,3 +139,4 @@ struct DeviceInfoSheet: View {
         return date.formatted(date: .abbreviated, time: .standard)
     }
 }
+#endif

@@ -1,5 +1,12 @@
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// Threads and Instagram APKs hosted on Cloudflare R2, one folder per app with a `manifest.json`.
 /// Files are downloaded once into a cache on the Mac, checked against SHA-256, and installed together.

@@ -1,5 +1,9 @@
 import Foundation
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 
 /// A saved test configuration. Selection is deliberately distinct from applying it to Android.
 struct DeviceTestProfile: Codable, Equatable, Identifiable {

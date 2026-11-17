@@ -1,3 +1,4 @@
+#if canImport(AppKit)
 import AppKit
 import CryptoKit
 import Foundation
@@ -215,3 +216,4 @@ final class AppUpdater: ObservableObject {
         open "$current"
         """
 }
+#endif

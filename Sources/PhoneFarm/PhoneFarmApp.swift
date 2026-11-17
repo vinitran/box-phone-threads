@@ -1,4 +1,8 @@
+#if canImport(SwiftUI)
 import SwiftUI
+#else
+import Foundation
+#endif
 
 @main
 @MainActor
@@ -17,9 +21,15 @@ enum PhoneFarmEntryPoint {
             FileHandle.standardError.write(Data("Không khởi chạy tự động: tham số hoặc mật khẩu mở app không hợp lệ.\n".utf8))
             exit(1)
         }
+        #if canImport(SwiftUI)
         PhoneFarmApp.main()
+        #else
+        HeadlessRunner.main()
+        #endif
     }
 }
+
+#if canImport(SwiftUI)
 
 struct PhoneFarmApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
@@ -62,3 +72,4 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         manager.stopAll()
     }
 }
+#endif

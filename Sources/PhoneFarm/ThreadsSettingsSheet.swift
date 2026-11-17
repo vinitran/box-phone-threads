@@ -1,3 +1,4 @@
+#if canImport(SwiftUI)
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -116,3 +117,4 @@ struct ThreadsSettingsSheet: View {
         } catch { status = error.localizedDescription }
     }
 }
+#endif

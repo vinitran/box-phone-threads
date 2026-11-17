@@ -1,4 +1,6 @@
+#if canImport(AppKit)
 import AppKit
+#endif
 import Foundation
 
 /// Keeps the details the device card has no room for: what the AI answered whenever a reply was
@@ -71,9 +73,10 @@ enum DiagnosticLog {
         return String(tail[start.lowerBound...])
     }
 
+    #if canImport(AppKit)
     /// Copies a report for one phone: app version, the card's message and the recent log.
     static func copyReport(device: String, message: String) {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let version = AppResources.version
         let log = recent()
         let report = """
             Phone Farm \(version) · \(device)
@@ -85,4 +88,5 @@ enum DiagnosticLog {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(report, forType: .string)
     }
+    #endif
 }

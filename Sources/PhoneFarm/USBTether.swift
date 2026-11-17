@@ -40,8 +40,8 @@ enum USBTether {
         let apk: URL
 
         static var bundled: Tools? {
-            guard let gnirehtet = Bundle.main.url(forResource: "gnirehtet", withExtension: nil, subdirectory: "gnirehtet"),
-                  let apk = Bundle.main.url(forResource: "gnirehtet", withExtension: "apk", subdirectory: "gnirehtet")
+            guard let gnirehtet = AppResources.url("gnirehtet", ext: nil, subdirectory: "gnirehtet"),
+                  let apk = AppResources.url("gnirehtet", ext: "apk", subdirectory: "gnirehtet")
             else { return nil }
             return Tools(gnirehtet: gnirehtet, apk: apk)
         }

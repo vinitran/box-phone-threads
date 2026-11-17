@@ -1,3 +1,4 @@
+#if canImport(SwiftUI)
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -884,3 +885,4 @@ private struct DeviceCard: View {
         }
     }
 }
+#endif

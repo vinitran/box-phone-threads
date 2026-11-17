@@ -1,7 +1,10 @@
+#if canImport(CryptoKit)
 import CommonCrypto
 import CryptoKit
+#else
+import Crypto
+#endif
 import Foundation
-import Security
 
 /// Password-protected secret: PBKDF2-HMAC-SHA256 derives an AES-256-GCM key from the password.
 /// The file holds only the salt, iteration count and sealed box, so it can be committed to git.
@@ -30,9 +33,9 @@ enum EncryptedKey {
     static let defaultIterations = 600_000
 
     static func encrypt(_ secret: String, password: String, iterations: Int = defaultIterations) throws -> Data {
-        var salt = Data(count: 16)
-        let status = salt.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }
-        guard status == errSecSuccess else { throw Failure.randomUnavailable }
+        // SystemRandomNumberGenerator is the OS CSPRNG (arc4random_buf on Apple, getrandom on Linux).
+        var generator = SystemRandomNumberGenerator()
+        let salt = Data((0..<16).map { _ in UInt8.random(in: .min ... .max, using: &generator) })
         let key = try deriveKey(password: password, salt: salt, iterations: iterations)
         guard let sealed = try AES.GCM.seal(Data(secret.utf8), using: key).combined else { throw Failure.invalidFile }
         let encoder = JSONEncoder()
@@ -58,6 +61,7 @@ enum EncryptedKey {
     private static func deriveKey(password: String, salt: Data, iterations: Int) throws -> SymmetricKey {
         let passwordBytes = Array(password.utf8)
         guard !passwordBytes.isEmpty else { throw Failure.wrongPassword }
+        #if canImport(CommonCrypto)
         var derived = [UInt8](repeating: 0, count: 32)
         let status = salt.withUnsafeBytes { saltBytes in
             passwordBytes.withUnsafeBufferPointer { passwordBuffer in
@@ -71,5 +75,25 @@ enum EncryptedKey {
         }
         guard status == kCCSuccess else { throw Failure.invalidFile }
         return SymmetricKey(data: derived)
+        #else
+        return SymmetricKey(data: pbkdf2SHA256(password: passwordBytes, salt: salt, iterations: iterations))
+        #endif
+    }
+
+    /// PBKDF2-HMAC-SHA256 (RFC 8018) for one 32-byte block, used where CommonCrypto is missing (Linux).
+    /// A test checks it gives the same key as CommonCrypto, so files encrypted on the Mac open here.
+    static func pbkdf2SHA256(password: [UInt8], salt: Data, iterations: Int) -> Data {
+        let keyed = HMAC<SHA256>(key: SymmetricKey(data: password))
+        var mac = keyed
+        mac.update(data: salt + Data([0, 0, 0, 1]))
+        var block = Data(mac.finalize())
+        var result = [UInt8](block)
+        for _ in 1..<max(iterations, 1) {
+            var next = keyed
+            next.update(data: block)
+            block = Data(next.finalize())
+            for (index, byte) in block.enumerated() { result[index] ^= byte }
+        }
+        return Data(result)
     }
 }

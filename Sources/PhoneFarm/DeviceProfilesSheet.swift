@@ -1,3 +1,4 @@
+#if canImport(SwiftUI)
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -246,3 +247,4 @@ struct DeviceProfilesSheet: View {
         } catch { failure = error.localizedDescription }
     }
 }
+#endif
