@@ -169,6 +169,9 @@ enum ThreadsLoop {
                 state.counts = Counts(); state.failedSlots = 0; state.restUntil = nil; state.graceEnd = nil
                 continue
             }
+            // Resumed after the window already ended (the app was off): its last comment was before
+            // the deadline, so its rest counts from there, not from now.
+            let resumedLate = now() >= deadline
             if let grace = state.graceEnd {
                 if now() < grace {
                     event(.keepingOpen(cycle: cycle, counts: state.counts, until: grace))
@@ -245,10 +248,7 @@ enum ThreadsLoop {
                 event(.finishingWindow(cycle: cycle, counts: state.counts, until: deadline))
                 try await wait(until: deadline)
             }
-            // Rest starts now, as before. Only a saved window resumed after its whole rest would
-            // already have passed counts from its deadline, so a stale window does not block for 4 more hours.
-            let stale = now() > deadline.addingTimeInterval(TimeInterval(cycleRestSeconds))
-            state.restUntil = (stale ? deadline : now()).addingTimeInterval(TimeInterval(cycleRestSeconds))
+            state.restUntil = (resumedLate ? deadline : now()).addingTimeInterval(TimeInterval(cycleRestSeconds))
         }
     }
 }

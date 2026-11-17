@@ -125,12 +125,9 @@ enum ROMProfileSchedule {
         var record = record
         let today = dayKey(date)
         if record.day != today { record.day = today; record.commentsToday = 0 }
-        let old = record.state
-        if old.cycle == newState.cycle && old.start == newState.start {
-            record.commentsToday += max(0, newState.counts.total - old.counts.total)
-        } else {
-            record.commentsToday += newState.counts.total
-        }
+        // Only a rise in counts is a new comment. A new cycle is written one field at a time (cycle,
+        // then start, then counts), so counts that only reset or carry over must not be added again.
+        record.commentsToday += max(0, newState.counts.total - record.state.counts.total)
         record.state = newState
         return record
     }

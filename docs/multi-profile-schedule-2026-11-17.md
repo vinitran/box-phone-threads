@@ -35,7 +35,8 @@ phút, khóa lỗi, số comment hôm nay) được lưu vào SQLite `app_settin
 
 - Khởi động lại giữa khung: chạy tiếp đúng kế hoạch cũ. Slot đã nhận trước khi app tắt **không gửi lại**, vì có thể đã bấm Đăng.
 - Profile đang nghỉ thì không chạy trước giờ nghỉ đã lưu.
-- Khung lưu đã quá hạn lâu (quá cả 4 giờ nghỉ) thì tính nghỉ từ hạn của khung, không cộng thêm 4 giờ tính từ lúc mở lại.
+- Profile đang dở khung khi app tắt được chạy tiếp **trước**, để phần còn lại của khung không bị trôi qua trong lúc profile khác chạy.
+- Mở lại khi khung đã hết hạn: không gửi gì thêm, giờ nghỉ tính từ hạn của khung chứ không tính từ lúc mở lại.
 
 ## Trạng thái
 
@@ -60,6 +61,7 @@ Clock giả và callback, không đụng điện thoại hay tài khoản (`ROMP
 - Hai profile khác nhau lỗi liên tiếp thì dừng hết; lỗi của máy dừng ngay
 - 3 lần lỗi thì tắt; mọi profile bị tắt thì dừng kèm lý do
 - Dừng giữa khung rồi chạy lại: không lập kế hoạch lại, không gửi lại slot đã nhận, nghỉ đúng giờ đã lưu
-- Lưu và đọc qua SQLite thật, tách theo máy; đếm comment trong ngày; khung quá hạn lâu
+- Lưu và đọc qua SQLite thật, tách theo máy; đếm comment trong ngày qua lúc đổi chu kỳ thật; khung quá hạn
+- Profile dở khung chạy tiếp trước; profile vừa bấm Bật lại không bị bảng hiện lại là đã tắt
 
-Kết quả `swift test`: **90 test, 0 lỗi**, 1 test live bị bỏ qua.
+Kết quả `swift test`: **94 test, 0 lỗi**, 1 test live bị bỏ qua.

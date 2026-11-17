@@ -53,7 +53,14 @@ enum ROMProfileAlternation {
         var activeID: String?
         var preparingID: String?
 
+        /// Turning a profile back on rewrites its saved health; pick that up without restarting.
+        func reloadEnabled() {
+            for profile in targets where records[profile.id]!.health.disabled {
+                if let saved = store.load(profile.id)?.health, !saved.disabled { records[profile.id]!.health = saved }
+            }
+        }
         func publish() {
+            reloadEnabled() // Otherwise a refresh would show a profile just turned back on as off again.
             let today = ROMProfileSchedule.dayKey(now())
             schedule(targets.map { profile in
                 let record = records[profile.id]!, state = states[profile.id]!, health = record.health
@@ -94,19 +101,19 @@ enum ROMProfileAlternation {
             let health = records[profile.id]!.health
             return max(states[profile.id]!.restUntil ?? .distantPast, health.retryAt ?? .distantPast)
         }
+        /// A window cut off by a restart: it resumes first, before its deadline passes unused.
+        func hasOpenWindow(_ profile: ROMProfile) -> Bool {
+            let state = states[profile.id]!
+            guard let start = state.start, state.restUntil == nil else { return false }
+            return start.addingTimeInterval(TimeInterval(ThreadsLoop.activeSeconds)) > now()
+        }
         func close(_ profile: ROMProfile) async throws {
             let closed = await Task.detached { @MainActor in await stopSession(profile) }.value
             guard closed else { throw ROMProfileRotation.RotationError.couldNotStop }
         }
         while true {
             try Task.checkCancellation()
-            // Turning a profile back on rewrites its saved health; pick that up without restarting.
-            for profile in targets where records[profile.id]!.health.disabled {
-                if let saved = store.load(profile.id)?.health, !saved.disabled {
-                    records[profile.id]!.health = saved
-                    publish()
-                }
-            }
+            publish() // Also picks up profiles turned back on.
             let usable = targets.filter { !records[$0.id]!.health.disabled }
             guard !usable.isEmpty else {
                 throw AllDisabled(reasons: targets.map { "\($0.name): \(records[$0.id]!.health.reason ?? "lỗi")" })
@@ -114,7 +121,8 @@ enum ROMProfileAlternation {
             // Prefer whoever has waited longest after a window; if all are resting or locked, take the
             // earliest ready one and leave the physical phone alone until its preparation is due.
             let eligible = usable.filter { ready($0) <= now() }
-            let target = eligible.filter { $0.id != lastFinished }.min(by: { ready($0) < ready($1) })
+            let target = eligible.first(where: hasOpenWindow)
+                ?? eligible.filter { $0.id != lastFinished }.min(by: { ready($0) < ready($1) })
                 ?? eligible.first ?? usable.min(by: { ready($0) < ready($1) })!
             let next = usable.filter { $0.id != target.id }.min(by: { ready($0) < ready($1) }) ?? target
             let changesUser = currentID != target.id
@@ -143,7 +151,6 @@ enum ROMProfileAlternation {
                 // The switch may or may not have happened. Make sure nothing runs for this account,
                 // lock only this profile, and let the next one take the phone.
                 currentID = nil
-                try await close(target)
                 var health = records[target.id]!.health
                 health.failures += 1
                 health.reason = error.localizedDescription
@@ -154,7 +161,8 @@ enum ROMProfileAlternation {
                     health.retryAt = now().addingTimeInterval(ROMProfileSchedule.retrySeconds)
                 }
                 records[target.id]!.health = health
-                save(target)
+                save(target) // Before closing: if closing fails and everything stops, the lock is still kept.
+                try await close(target)
                 notice(target, health.disabled
                        ? "\(target.name) lỗi \(health.failures) lần liên tiếp nên đã tắt: \(error.localizedDescription)"
                        : "\(target.name) tạm khóa đến \(ROMProfileSchedule.Entry.time(health.retryAt!)): \(error.localizedDescription)")

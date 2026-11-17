@@ -267,4 +267,72 @@ final class ROMProfileScheduleTests: XCTestCase {
         XCTAssertEqual(state.cycle, 2)
         XCTAssertNotNil(state.start)
     }
+
+    func testTodayCountMatchesCommentsSentAcrossARealCycleChange() async throws {
+        // Start shortly after local midnight so both windows and the rest fall on one day.
+        let clock = Clock()
+        clock.date = Calendar.current.startOfDay(for: clock.date).addingTimeInterval(1800)
+        let state = ThreadsLoop.State()
+        var record = ROMProfileSchedule.Record(), sent = 0
+        let firstWindow = ThreadsLoop.makePlan { $0.lowerBound }.count
+        state.onChange = { record = ROMProfileSchedule.counting(record, newState: state.snapshot, at: clock.date) }
+        do {
+            try await ThreadsLoop.run(state: state, round: { _, _, _, _, _ in
+                if sent == firstWindow + 2 { throw Stop.done }
+                sent += 1
+                clock.advance(300)
+                return .init(submitted: true, readyForNext: true, message: "fixture")
+            }, closeThreads: {}, event: { _ in }, plan: { ThreadsLoop.makePlan { $0.lowerBound } },
+               cooldown: { 180 }, now: { clock.date }, sleep: { clock.advance(TimeInterval($0)) })
+            XCTFail("Must stop")
+        } catch Stop.done {}
+        XCTAssertEqual(state.cycle, 2)
+        XCTAssertEqual(record.commentsToday, sent, "The first window's comments are not added again when the cycle changes")
+    }
+
+    func testWindowCutByARestartResumesFirst() async throws {
+        let a = profile(10), b = profile(11), clock = Clock(), memory = MemoryStore()
+        // B was an hour into its window when the app stopped; A is the active Android user.
+        memory.records[b.id] = .init(state: .init(cycle: 1, start: clock.date.addingTimeInterval(-3600),
+                                                  slots: ThreadsLoop.makePlan { $0.lowerBound }, nextSlot: 2))
+        var first: String?
+        do {
+            try await ROMProfileAlternation.run(profiles: [a, b], startingAt: a.id, prepare: { _ in },
+                runWindow: { profile, _ in first = profile.id; throw Stop.done }, stopSession: { _ in true }, event: { _ in },
+                store: memory.store, now: { clock.date }, uptime: { 0 }, sleepUntil: { clock.date = max(clock.date, $0) })
+            XCTFail("Must stop")
+        } catch Stop.done {}
+        XCTAssertEqual(first, b.id)
+    }
+
+    func testWindowResumedAfterItsDeadlineRestsFromTheDeadline() async throws {
+        let clock = Clock()
+        let start = clock.date.addingTimeInterval(-TimeInterval(ThreadsLoop.activeSeconds) - 1800)
+        let state = ThreadsLoop.State(.init(cycle: 1, start: start, slots: ThreadsLoop.makePlan { $0.lowerBound }, nextSlot: 2))
+        do {
+            try await ThreadsLoop.run(state: state, yieldAtCycleRest: true, round: { _, _, _, _, _ in
+                XCTFail("Nothing is sent after the deadline"); throw Stop.done
+            }, closeThreads: {}, event: { _ in }, now: { clock.date }, sleep: { clock.advance(TimeInterval($0)) })
+            XCTFail("Must yield")
+        } catch let rest as ThreadsLoop.CycleRest {
+            XCTAssertEqual(rest.until, start.addingTimeInterval(TimeInterval(ThreadsLoop.activeSeconds + ThreadsLoop.cycleRestSeconds)))
+        }
+    }
+
+    func testProfileTurnedBackOnDoesNotShowAsOffAgain() async throws {
+        let a = profile(10), b = profile(11), c = profile(12), clock = Clock(), memory = MemoryStore()
+        memory.records[a.id] = .init(health: .init(failures: 3, retryAt: nil, disabled: true, reason: "proxy"))
+        var entries: [ROMProfileSchedule.Entry] = []
+        do {
+            try await ROMProfileAlternation.run(profiles: [a, b, c], startingAt: b.id, prepare: { _ in },
+                runWindow: { _, state in
+                    memory.records[a.id]!.health = .init() // The "Bật lại" button, while B is running.
+                    state.nextSlot += 1 // Any change refreshes the table.
+                    throw Stop.done
+                }, stopSession: { _ in true }, event: { _ in }, store: memory.store,
+                schedule: { entries = $0 }, now: { clock.date }, uptime: { 0 }, sleepUntil: { clock.date = max(clock.date, $0) })
+            XCTFail("Must stop")
+        } catch Stop.done {}
+        XCTAssertEqual(entries.first { $0.id == a.id }?.phase, .ready)
+    }
 }

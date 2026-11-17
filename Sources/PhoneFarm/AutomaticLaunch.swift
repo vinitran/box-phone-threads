@@ -76,7 +76,10 @@ enum AutomaticLaunch {
                 try await Task.sleep(for: .seconds(5))
                 await manager.refresh()
             }
-            status("stopped", request: request, manager: manager)
+            // The runner ended by itself: an error it reported (all profiles off, two profiles failing,
+            // a device failure) is a failed run, so a service manager sees a non-zero exit.
+            let failed = manager.activities[request.serial]?.hasIssue == true && !Task.isCancelled
+            status(failed ? "failed" : "stopped", request: request, manager: manager)
         } catch {
             status(Task.isCancelled ? "stopped" : "failed", request: request, manager: manager)
         }
