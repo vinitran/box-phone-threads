@@ -38,7 +38,11 @@ else
         bash -c 'cargo build --release --locked --target-dir /target && cp /target/release/gnirehtet /out/gnirehtet'
 fi
 
-# KeyboardReader.dex runs on the phone, so it is the same file for every host; build it like build-app.sh.
+# KeyboardReader.dex runs on the phone, so it is the same file for every host. A host without the Android
+# SDK can pass one built elsewhere: PHONE_FARM_DEX=/path/KeyboardReader.dex. Otherwise build it like build-app.sh.
+if [[ -n "${PHONE_FARM_DEX:-}" ]]; then
+    cp "$PHONE_FARM_DEX" "$out/Resources/KeyboardReader.dex"
+else
 reader_dir="$PWD/.build/keyboard-reader-linux"
 sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 for candidate in "$sdk" "$HOME/Library/Android/sdk" "$HOME/Android/Sdk"; do
@@ -62,6 +66,7 @@ javac --release 8 -classpath "$android_jar" -d "$reader_dir" android/*.java
     "$reader_dir"/AccessibilitySession*.class "$reader_dir"/KeyboardReader*.class "$reader_dir"/ThreadsReader*.class \
     "$reader_dir"/ProxyCheck.class "$reader_dir"/KeyboardTyper*.class "$reader_dir"/DeviceProfileReader.class "$reader_dir"/Gallery*.class "$reader_dir"/GboardSetup.class
 cp "$reader_dir/classes.dex" "$out/Resources/KeyboardReader.dex"
+fi
 
 cp Resources/gnirehtet/gnirehtet.apk Resources/gnirehtet/LICENSE "$out/Resources/gnirehtet/"
 cp -R Resources/ThreadsDefaults "$out/Resources/ThreadsDefaults"
