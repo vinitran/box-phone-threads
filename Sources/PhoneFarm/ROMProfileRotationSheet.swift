@@ -24,7 +24,7 @@ struct ROMProfileRotationSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(fixedMode == .restWindows ? "Chạy nhiều profile theo ca nghỉ" : fixedMode == .timed ? "Đổi profile mỗi \(Int(ROMProfileRotation.secondsPerProfile / 60)) phút" : "Tự động đổi profile")
+            Text(fixedMode == .restWindows ? "Chạy nhiều profile theo ca nghỉ" : fixedMode == .turns ? "Xoay theo lượt · ~\(Int(ROMProfileRotation.secondsPerProfile / 60)) phút mỗi profile" : "Tự động đổi profile")
                 .font(.title2.weight(.semibold))
             if fixedMode == nil {
                 Picker("Kịch bản", selection: $mode) {
@@ -35,7 +35,7 @@ struct ROMProfileRotationSheet: View {
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Text(mode == .restWindows
                  ? "Mỗi profile chạy khung 3 giờ rồi nghỉ 4 giờ; máy chuyển cho profile đã chờ lâu nhất. Không đổi ở các khoảng chờ ngắn giữa comment. Nếu mọi profile còn nghỉ thì giữ nguyên máy; đo thời gian chuyển để chuẩn bị sớm cho ca tiếp theo. Lịch được lưu lại nên tắt app hay khởi động lại máy vẫn chạy tiếp đúng giờ nghỉ."
-                 : "Hết \(Int(ROMProfileRotation.secondsPerProfile / 60)) phút sẽ ngắt lượt đang chạy, đóng Threads rồi chuyển sang profile tiếp theo và lặp lại. Thời gian sao lưu/chuyển profile không tính vào thời gian chạy.")
+                 : "Mỗi lượt khoảng \(Int(ROMProfileRotation.secondsPerProfile / 60)) phút: chuyển profile và kiểm tra proxy, Gboard; comment theo lịch riêng của profile (đọc bài trước khi reply), thêm comment thứ hai nếu đã đủ khoảng cách và còn thời gian; giữ Threads mở 1 phút sau khi gửi rồi đóng. Không bao giờ đổi khi đang gõ hoặc gửi. Máy đi tới profile có comment đến lịch sớm nhất, bỏ qua profile đang nghỉ; nếu chưa profile nào đến lịch thì không đổi. Lịch được lưu lại như chế độ theo ca nghỉ.")
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
@@ -47,7 +47,7 @@ struct ROMProfileRotationSheet: View {
                                 Text("\(profile.name) · User \(profile.userID)").fontWeight(.medium)
                                 Text(profile.canRotate ? profile.proxy?.address ?? "" : profile.isDeleting ? "Đang xoá" : "Cần profile riêng với proxy ép tuyến")
                                     .font(.caption).foregroundStyle(profile.canRotate ? Color.secondary : Color.orange)
-                                if mode == .restWindows, let health = manager.scheduledHealth(device, profileID: profile.id), health.failures > 0 {
+                                if let health = manager.scheduledHealth(device, profileID: profile.id), health.failures > 0 {
                                     Text((health.disabled ? "Đã tắt sau \(health.failures) lần lỗi" : "Đang tạm khóa sau \(health.failures) lần lỗi")
                                          + " · chạy lại sẽ bật lại. \(health.reason ?? "")")
                                         .font(.caption).foregroundStyle(Color.orange).lineLimit(2)
@@ -58,14 +58,12 @@ struct ROMProfileRotationSheet: View {
                 }.padding(4)
             }.frame(minHeight: 150, maxHeight: 270)
             Text("Chọn ít nhất 2 profile. Cài Gboard/Threads/Instagram và đăng nhập tài khoản riêng trước. Mỗi profile cần proxy riêng, kể cả Owner. "
-                 + (mode == .restWindows
-                    ? "Profile lỗi proxy, thiếu app hoặc Gboard bị tạm khóa 1 giờ rồi thử lại, lỗi 3 lần liên tiếp thì tắt; các profile khác vẫn chạy. Hai profile khác nhau lỗi liên tiếp, hoặc lỗi của máy, thì dừng cả luồng."
-                    : "Nếu profile chưa sẵn sàng hoặc proxy lỗi, luồng dừng và báo profile cần kiểm tra."))
+                 + "Profile lỗi proxy, thiếu app hoặc Gboard bị tạm khóa 1 giờ rồi thử lại, lỗi 3 lần liên tiếp thì tắt; các profile khác vẫn chạy. Hai profile khác nhau lỗi liên tiếp, hoặc lỗi của máy, thì dừng cả luồng.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button("Đóng") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
-                Button(mode == .restWindows ? "Chạy \(selected.count) profile theo ca nghỉ" : "Chạy luân phiên \(selected.count) profile") {
+                Button(mode == .restWindows ? "Chạy \(selected.count) profile theo ca nghỉ" : "Xoay \(selected.count) profile theo lượt") {
                     manager.runRotatingThreads(device, profileIDs: selected, mode: mode)
                     if manager.runningThreads.contains(device.id) { dismiss() }
                 }.buttonStyle(.borderedProminent)

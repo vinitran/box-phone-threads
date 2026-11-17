@@ -6,11 +6,11 @@ struct AutomaticLaunchRequest: Equatable {
     static let maxProfiles = 16
     let serial: String
     let users: [Int]
-    /// nil: rest windows (3 hours on, 4 hours rest). A number: switch profile every this many minutes.
+    /// nil: rest windows (a profile keeps the phone for its 3-hour window). A number: turns of about this many minutes.
     var minutes: Int? = nil
     struct Invalid: LocalizedError {
         var errorDescription: String? {
-            "Dùng --run-profiles SERIAL USER_A USER_B [USER_C …] (theo ca nghỉ), --rotate-profiles PHÚT SERIAL USER_A USER_B [USER_C …] (đổi profile mỗi PHÚT phút, 5–180) hoặc --run-two-profiles SERIAL USER_A USER_B; mật khẩu mở app gửi riêng qua stdin."
+            "Dùng --run-profiles SERIAL USER_A USER_B [USER_C …] (theo ca nghỉ), --rotate-profiles PHÚT SERIAL USER_A USER_B [USER_C …] (xoay theo lượt, mỗi lượt khoảng PHÚT phút, 5–60) hoặc --run-two-profiles SERIAL USER_A USER_B; mật khẩu mở app gửi riêng qua stdin."
         }
     }
     static func parse(_ arguments: [String]) throws -> Self? {
@@ -41,7 +41,7 @@ enum AutomaticLaunch {
         let object: [String: Any] = [
             "phase": phase, "pid": ProcessInfo.processInfo.processIdentifier,
             "version": AppResources.version,
-            "serial": request.serial, "users": request.users, "mode": request.minutes == nil ? "restWindows" : "timed",
+            "serial": request.serial, "users": request.users, "mode": request.minutes == nil ? "restWindows" : "turns",
             "minutes": request.minutes ?? 0,
             "activeUser": device.flatMap { manager.romProfiles[$0.id]?.activeUser } ?? -1,
             "running": device.map { manager.runningThreads.contains($0.id) } ?? false,
@@ -71,7 +71,7 @@ enum AutomaticLaunch {
                         guard targets.count == request.users.count else { throw AutomaticLaunchRequest.Invalid() }
                         _ = try ROMProfileRotation.ordered(targets, startingAt: list.active?.id)
                         manager.runRotatingThreads(device, profileIDs: Set(targets.map(\.id)),
-                                                  mode: request.minutes == nil ? .restWindows : .timed, resetHealth: false,
+                                                  mode: request.minutes == nil ? .restWindows : .turns, resetHealth: false,
                                                   visitSeconds: TimeInterval((request.minutes ?? 15) * 60))
                         started = manager.runningThreads.contains(device.id)
                         break

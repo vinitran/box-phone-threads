@@ -365,4 +365,69 @@ final class ROMProfileScheduleTests: XCTestCase {
         XCTAssertEqual(windows, [a.id, b.id, a.id])
         XCTAssertEqual(closed.first, a.id, "A's Threads is closed as soon as its proxy fails")
     }
+
+    func testTurnsVisitTheEarliestDueProfileForOneOrTwoCommentsAndKeepEachSchedule() async throws {
+        let a = profile(10), b = profile(11), c = profile(12), clock = Clock(), memory = MemoryStore()
+        struct Sent { let profile: String; let cycle: Int; let kind: ThreadsCommentKind; let at: Date; let start: Date }
+        var sent: [Sent] = [], visits: [(String, Int)] = [], current = a.id, inRound = false
+        let turn: TimeInterval = 15 * 60
+        do {
+            try await ROMProfileAlternation.run(profiles: [a, b, c], startingAt: a.id, prepare: { target in
+                XCTAssertFalse(inRound, "Never switch while a comment is being typed or sent")
+                if sent.count >= 60 { throw Stop.done }
+                if current != target.id { clock.advance(150); current = target.id }
+            }, runWindow: { profile, state in
+                let before = sent.count
+                defer { visits.append((profile.id, sent.count - before)) }
+                try await ThreadsLoop.run(state: state, yieldAtCycleRest: true, round: { _, cycle, _, kind, _ in
+                    inRound = true
+                    defer { inRound = false }
+                    clock.advance(240) // Reading the feed, then typing and sending.
+                    sent.append(.init(profile: profile.id, cycle: cycle, kind: kind, at: clock.date, start: state.start!))
+                    return .init(submitted: true, readyForNext: true, message: "fixture")
+                }, closeThreads: {}, event: { _ in }, plan: { ThreadsLoop.makePlan { $0.lowerBound } },
+                   cooldown: { 180 }, now: { clock.date }, sleep: { clock.advance(TimeInterval($0)) })
+            }, stopSession: { _ in true }, event: { _ in }, store: memory.store, turnSeconds: turn,
+               now: { clock.date }, uptime: { clock.date.timeIntervalSince1970 }, sleepUntil: { clock.date = max(clock.date, $0) })
+            XCTFail("Must stop")
+        } catch Stop.done {}
+        XCTAssertEqual(visits.prefix(6).map(\.0), [a, b, c, a, b, c].map(\.id), "A → B → C → A")
+        for (index, visit) in visits.enumerated() {
+            XCTAssertTrue((1...ThreadsLoop.commentsPerTurn).contains(visit.1), "Visit \(index) sent \(visit.1); a visit is only made for a due comment")
+        }
+        for id in [a.id, b.id, c.id] {
+            let own = sent.filter { $0.profile == id }
+            XCTAssertEqual(own.first?.kind, .promotion)
+            for (previous, next) in zip(own, own.dropFirst()) {
+                if next.kind == .ordinary { XCTAssertEqual(previous.kind, .promotion, "Every reply follows its promotion, in order") }
+                XCTAssertLessThan(next.at, next.start.addingTimeInterval(TimeInterval(ThreadsLoop.activeSeconds) + 300))
+                if next.cycle != previous.cycle {
+                    let rested = previous.start.addingTimeInterval(TimeInterval(ThreadsLoop.activeSeconds + ThreadsLoop.cycleRestSeconds))
+                    XCTAssertGreaterThanOrEqual(next.at, rested, "No comment before the four-hour rest ends")
+                }
+            }
+            XCTAssertGreaterThan(Set(own.map(\.cycle)).count, 1, "The run covers more than one cycle")
+        }
+    }
+
+    func testTurnEndNeverInterruptsARoundAndYieldsAfterTheGraceMinute() async throws {
+        let clock = Clock(), state = ThreadsLoop.State()
+        var trace: [String] = []
+        do {
+            try await ThreadsRunContext.$turnEnd.withValue(clock.date.addingTimeInterval(60)) {
+                try await ThreadsLoop.run(state: state, yieldAtCycleRest: true, round: { _, _, _, _, limit in
+                    XCTAssertGreaterThan(limit, clock.date.addingTimeInterval(3600), "The turn end is not a limit for the round")
+                    clock.advance(300) // Runs past the turn end.
+                    trace.append("sent")
+                    return .init(submitted: true, readyForNext: true, message: "fixture")
+                }, closeThreads: { trace.append("close") }, event: { _ in },
+                   plan: { ThreadsLoop.makePlan { $0.lowerBound } }, cooldown: { 180 },
+                   now: { clock.date }, sleep: { clock.advance(TimeInterval($0)) })
+            }
+            XCTFail("Must yield")
+        } catch is ThreadsLoop.TurnEnded {}
+        XCTAssertEqual(trace, ["sent", "close"], "The comment finished, Threads stayed open a minute, then closed")
+        XCTAssertEqual(state.counts.total, 1)
+        XCTAssertEqual(state.nextSlot, 1, "The next slot is kept for the next visit")
+    }
 }

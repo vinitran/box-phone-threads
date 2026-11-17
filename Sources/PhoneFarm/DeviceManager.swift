@@ -1148,7 +1148,7 @@ extension DeviceManager {
               let list = romProfiles[device.id] else { return }
         let selected = list.profiles.filter { profileIDs.contains($0.id) }
         do {
-            if mode == .restWindows, selected.count < 2 { throw ROMProfileAlternation.SelectionError() }
+            if selected.count < 2 { throw ROMProfileAlternation.SelectionError() }
             _ = try ROMProfileRotation.ordered(selected, startingAt: list.active?.id)
         }
         catch { actionError = ActionError(title: "Chưa chạy được luân phiên profile", details: error.localizedDescription); return }
@@ -1156,7 +1156,6 @@ extension DeviceManager {
         activities[device.id] = Activity(progress: DeviceProgress(message: "Đang chuẩn bị chạy luân phiên profile"), startedAt: Date())
         threadsTasks[device.id] = Task {
             defer { finishThreadsTask(device) }
-            var states: [String: ThreadsLoop.State] = [:]
             do {
                 let prepare: @MainActor @Sendable (ROMProfile) async throws -> Void = { profile in
                     // An Android-user mutation must settle and reconcile even if Stop was pressed.
@@ -1166,7 +1165,7 @@ extension DeviceManager {
                     let session = ROMSession(profileID: profile.id, userID: profile.userID)
                     self.threadsSessions[device.id] = session
                     try await ROMTaskContext.$session.withValue(session) {
-                        try await self.runThreadsLoopBody(device, state: state, yieldAtCycleRest: mode == .restWindows)
+                        try await self.runThreadsLoopBody(device, state: state, yieldAtCycleRest: true)
                     }
                 }
                 let stopSession: @MainActor @Sendable (ROMProfile) async -> Bool = { profile in
@@ -1182,33 +1181,25 @@ extension DeviceManager {
                         self.updateThreadsActivity(device, progress: DeviceProgress(message: "Đang chuẩn bị \(status.profile.name) · sao lưu và kiểm tra proxy"))
                     }
                 }
-                if mode == .restWindows {
-                    let store = self.storage.map { ROMProfileSchedule.Store.sqlite($0, serial: device.serial) } ?? .memory
-                    if resetHealth {
-                        for profile in selected {
-                            guard var record = store.load(profile.id), record.health != ROMProfileSchedule.Health() else { continue }
-                            record.health = ROMProfileSchedule.Health()
-                            store.save(profile.id, record)
-                        }
+                let store = self.storage.map { ROMProfileSchedule.Store.sqlite($0, serial: device.serial) } ?? .memory
+                if resetHealth {
+                    for profile in selected {
+                        guard var record = store.load(profile.id), record.health != ROMProfileSchedule.Health() else { continue }
+                        record.health = ROMProfileSchedule.Health()
+                        store.save(profile.id, record)
                     }
-                    try await ROMProfileAlternation.run(profiles: selected, startingAt: list.active?.id,
-                        prepare: prepare, runWindow: runWindow, stopSession: stopSession, event: event,
-                        store: store, classify: Self.failureScope,
-                        schedule: { entries in self.profileSchedules[device.id] = entries },
-                        notice: { profile, message in
-                            DiagnosticLog.record("Tạm khóa profile", reason: message, raw: "User \(profile.userID) · \(profile.id)",
-                                                 serial: device.serial)
-                            self.updateThreadsActivity(device, progress: DeviceProgress(message: message + " · chuyển sang profile khác"),
-                                                       hasIssue: true)
-                        })
-                } else {
-                    try await ROMProfileRotation.run(profiles: selected, startingAt: list.active?.id, prepare: prepare,
-                        runSession: { profile, _ in
-                            let state = states[profile.id] ?? ThreadsLoop.State()
-                            states[profile.id] = state
-                            try await runWindow(profile, state)
-                        }, stopSession: stopSession, event: event, duration: visitSeconds)
                 }
+                try await ROMProfileAlternation.run(profiles: selected, startingAt: list.active?.id,
+                    prepare: prepare, runWindow: runWindow, stopSession: stopSession, event: event,
+                    store: store, classify: Self.failureScope,
+                    schedule: { entries in self.profileSchedules[device.id] = entries },
+                    notice: { profile, message in
+                        DiagnosticLog.record("Tạm khóa profile", reason: message, raw: "User \(profile.userID) · \(profile.id)",
+                                             serial: device.serial)
+                        self.updateThreadsActivity(device, progress: DeviceProgress(message: message + " · chuyển sang profile khác"),
+                                                   hasIssue: true)
+                    },
+                    turnSeconds: mode == .turns ? visitSeconds : nil)
             } catch {
                 let closed = await Task.detached { @MainActor in
                     await self.forceStopThreads(device, expectedUser: self.romProfiles[device.id]?.activeUser)

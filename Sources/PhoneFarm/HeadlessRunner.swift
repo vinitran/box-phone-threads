@@ -9,7 +9,7 @@ enum HeadlessRunner {
     static let usage = """
         Phone Farm (headless) chỉ chạy một lượt tự động:
           echo "<mật khẩu mở app>" | PhoneFarm --run-profiles SERIAL USER_A USER_B [USER_C …]
-          echo "<mật khẩu mở app>" | PhoneFarm --rotate-profiles 15 SERIAL USER_A USER_B [USER_C …]
+          echo "<mật khẩu mở app>" | PhoneFarm --rotate-profiles 15 SERIAL USER_A USER_B [USER_C …]   (xoay theo lượt ~15 phút)
           PhoneFarm --encrypt-threads-key [file-ra]
         Trạng thái ghi tại: \(AutomaticLaunch.statusURL.path)
 

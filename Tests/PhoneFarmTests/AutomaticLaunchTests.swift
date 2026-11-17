@@ -37,7 +37,7 @@ final class AutomaticLaunchTests: XCTestCase {
         for args in [
             ["--rotate-profiles", "test-device", "16", "17"],
             ["--rotate-profiles", "4", "test-device", "16", "17"],
-            ["--rotate-profiles", "181", "test-device", "16", "17"],
+            ["--rotate-profiles", "61", "test-device", "16", "17"],
             ["--rotate-profiles", "15", "test-device", "16"],
             ["--rotate-profiles", "15", "test-device", "16", "16"],
             ["--rotate-profiles", "15"]

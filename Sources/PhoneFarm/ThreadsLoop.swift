@@ -3,7 +3,12 @@ import Foundation
 /// An error the Threads loop must not retry: stop the loop and show it.
 protocol ThreadsLoopStop: Error {}
 
-enum ThreadsRunContext { @TaskLocal static var deadline: Date? }
+enum ThreadsRunContext {
+    @TaskLocal static var deadline: Date?
+    /// Turn mode: no new comment starts after this time. A round that already started always finishes,
+    /// so a profile is never switched while typing or sending.
+    @TaskLocal static var turnEnd: Date?
+}
 
 @MainActor
 enum ThreadsLoop {
@@ -14,6 +19,8 @@ enum ThreadsLoop {
     nonisolated static let retryDelays = [60, 180, 300]
     /// This many slots in a row failing every retry ends the 3-hour window early; the next cycle starts as usual.
     nonisolated static let failedSlotsBeforeRest = 3
+    /// Turn mode: at most this many comments per visit (one, plus one more if its slot is due in time).
+    nonisolated static let commentsPerTurn = 2
 
     struct Slot: Equatable, Codable {
         let kind: ThreadsCommentKind
@@ -58,6 +65,8 @@ enum ThreadsLoop {
 
     struct SliceEnded: Error, ThreadsLoopStop {}
     struct CycleRest: Error { let until: Date }
+    /// Turn mode: this visit is over (its time is used up or its next comment is not due yet).
+    struct TurnEnded: Error {}
 
     /// Kept per account while a runner visits other profiles. `onChange` runs after every change,
     /// so a runner can save it (SQLite) and resume after a crash or restart without sending a
@@ -146,6 +155,8 @@ enum ThreadsLoop {
         sleep: (Int) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
     ) async throws {
         let state = suppliedState ?? State()
+        let turnEnd = ThreadsRunContext.turnEnd
+        var sentThisTurn = 0
         func wait(until: Date) async throws {
             while now() < until {
                 try checkDeadline(nil, now: now())
@@ -184,6 +195,10 @@ enum ThreadsLoop {
                 let slot = state.slots[state.nextSlot]
                 let scheduled = max(start.addingTimeInterval(TimeInterval(slot.offset)), state.earliestNext)
                 guard scheduled < deadline, now() < deadline else { break }
+                // Turn mode: start a comment only if it is due within this visit; otherwise hand the phone on.
+                if let turnEnd, sentThisTurn >= commentsPerTurn || now() >= turnEnd || scheduled > turnEnd {
+                    throw TurnEnded()
+                }
                 if now() < scheduled {
                     event(.waiting(cycle: cycle, counts: state.counts, slot: slot, until: scheduled))
                     try await wait(until: scheduled)
@@ -232,6 +247,7 @@ enum ThreadsLoop {
                     continue
                 }
                 state.failedSlots = 0
+                sentThisTurn += 1
                 state.counts.record(slot.kind)
                 event(.submitted(cycle: cycle, counts: state.counts))
                 let finished = now()
@@ -244,6 +260,12 @@ enum ThreadsLoop {
                 state.graceEnd = nil
             }
             try? await closeThreads()
+            if turnEnd != nil, now() < deadline {
+                // Turn mode: nothing more to send in this window. It rests from its deadline, exactly as if
+                // it had waited there, and another profile uses the phone meanwhile.
+                state.restUntil = deadline.addingTimeInterval(TimeInterval(cycleRestSeconds))
+                continue
+            }
             if now() < deadline {
                 event(.finishingWindow(cycle: cycle, counts: state.counts, until: deadline))
                 try await wait(until: deadline)

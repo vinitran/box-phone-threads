@@ -489,7 +489,7 @@ private struct DeviceCard: View {
                 Button("Chạy nhiều profile theo ca nghỉ…") { rotationMode = .restWindows }
                     .buttonStyle(.borderedProminent).disabled(!canUse || isRunning || !manager.romCanMutate(device))
                     .help("Chọn từ hai profile trở lên: mỗi profile chạy khung 3 giờ rồi nghỉ 4 giờ, profile khác dùng máy trong lúc đó. Profile lỗi bị tạm khóa riêng.")
-                Button("Đổi profile mỗi \(Int(ROMProfileRotation.secondsPerProfile / 60)) phút…") { rotationMode = .timed }
+                Button("Xoay profile theo lượt (~\(Int(ROMProfileRotation.secondsPerProfile / 60)) phút)…") { rotationMode = .turns }
                     .buttonStyle(.bordered).disabled(!canUse || isRunning || !manager.romCanMutate(device))
             }
             let updatingProfile = manager.updatingProfile.contains(device.id)
@@ -676,6 +676,7 @@ private struct DeviceCard: View {
         case .preparing: return "arrow.triangle.2.circlepath"
         case .ready: return "circle"
         case .resting: return "moon.zzz"
+        case .waiting: return "clock"
         case .retrying: return "exclamationmark.triangle.fill"
         case .disabled: return "xmark.octagon.fill"
         }
@@ -684,7 +685,7 @@ private struct DeviceCard: View {
     private static func scheduleColor(_ phase: ROMProfileSchedule.Entry.Phase) -> Color {
         switch phase {
         case .active, .preparing: return .green
-        case .ready, .resting: return .secondary
+        case .ready, .resting, .waiting: return .secondary
         case .retrying: return .orange
         case .disabled: return .red
         }

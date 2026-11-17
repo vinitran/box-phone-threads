@@ -4,7 +4,33 @@ Mở rộng kịch bản **theo ca nghỉ** từ đúng 2 profile lên 2 profile
 Lịch mỗi profile không đổi: khung 3 giờ (5 lượt giới thiệu, sau mỗi lượt 1–2 reply thông
 thường), sau đó nghỉ 4 giờ. Kịch bản **Đổi mỗi 5 phút** giữ nguyên.
 
-## Chọn lượt
+## Hai kịch bản
+
+| | Theo ca nghỉ (`--run-profiles`) | Xoay theo lượt (`--rotate-profiles 15`) |
+| --- | --- | --- |
+| Máy ở với một profile | Cả khung 3 giờ | Một lượt khoảng 15–20 phút |
+| Mỗi lần vào | Mọi comment trong khung | 1 comment, thêm comment thứ 2 nếu đã đủ khoảng cách và đến lịch trong lượt |
+| Chọn profile | Profile đã chờ lâu nhất | Profile có comment đến lịch sớm nhất |
+
+Cả hai giữ lịch riêng của từng profile (5 giới thiệu, mỗi cái theo sau bởi 1–2 reply thông thường,
+trong khung 3 giờ, rồi nghỉ 4 giờ), khóa lỗi theo profile, và lưu lịch vào SQLite. Đổi qua lại giữa
+hai kịch bản vẫn dùng chung lịch đã lưu.
+
+### Một lượt (xoay theo lượt)
+
+1. Chuyển profile, kiểm tra profile, proxy, Gboard (khoảng 2,5 phút; app đo và chuẩn bị sớm để profile vào đúng lúc comment đến lịch).
+2. Comment theo lịch: đọc bài trên feed, chọn bài phù hợp, gõ và gửi.
+3. Giữ Threads mở 1 phút, đóng. Nếu comment kế tiếp đến lịch trong thời gian lượt (sau khoảng nghỉ 3–5 phút giữa hai comment) và lượt chưa đủ 2 comment thì làm tiếp.
+4. Hết lượt: đóng Threads, đổi profile.
+
+- Mốc hết lượt chỉ chặn việc **bắt đầu** comment mới. Comment đang gõ hoặc đang gửi luôn được làm xong; thử lại sau lỗi cũng được làm xong.
+- Chỉ vào profile khi có comment đến lịch. Chưa profile nào đến lịch thì giữ nguyên máy và chờ, không đổi profile chỉ để mở rồi đóng.
+- Profile đã hết comment trong khung được tính nghỉ 4 giờ từ hạn khung ngay, không tốn một lần đổi profile.
+- Với 4 profile, một vòng A → B → C → D → A mất khoảng 70–90 phút, nên mỗi profile được khoảng 2 lượt trong khung 3 giờ của nó. Comment nào đến hạn khung mà chưa tới lượt thì bỏ, không dồn sang khung sau.
+
+Chế độ cũ "đổi mỗi 5 phút" (cắt ngang khi hết giờ, kể cả lúc đang gõ) đã bỏ.
+
+## Chọn lượt (theo ca nghỉ)
 
 Máy được giao cho profile **đã chờ lâu nhất** trong số profile đã nghỉ đủ, tức chạy vòng tròn
 A→B→C→A. Từ 3 profile trở lên thì profile nào tới lượt cũng đã nghỉ đủ 4 giờ, nên máy không có
@@ -51,9 +77,10 @@ Thẻ máy có bảng từng profile: đang chạy, đang chuẩn bị, sẵn s�
 
 ```
 echo "<mật khẩu>" | PhoneFarm --run-profiles SERIAL USER_A USER_B [USER_C …]
+echo "<mật khẩu>" | PhoneFarm --rotate-profiles 15 SERIAL USER_A USER_B [USER_C …]
 ```
 
-Tối đa 16 user khác nhau. `--run-two-profiles SERIAL A B` vẫn dùng được.
+Tối đa 16 user khác nhau. Độ dài lượt 5–60 phút. `--run-two-profiles SERIAL A B` vẫn dùng được.
 
 ## Kiểm tra
 
@@ -66,5 +93,7 @@ Clock giả và callback, không đụng điện thoại hay tài khoản (`ROMP
 - Dừng giữa khung rồi chạy lại: không lập kế hoạch lại, không gửi lại slot đã nhận, nghỉ đúng giờ đã lưu
 - Lưu và đọc qua SQLite thật, tách theo máy; đếm comment trong ngày qua lúc đổi chu kỳ thật; khung quá hạn
 - Profile dở khung chạy tiếp trước; profile vừa bấm Bật lại không bị bảng hiện lại là đã tắt
+- Xoay theo lượt, 3 profile, nhiều chu kỳ với ThreadsLoop thật: A → B → C → A, mỗi lần vào có 1–2 comment, reply luôn sau giới thiệu của nó, không comment trước khi nghỉ đủ, không đổi profile khi đang gõ/gửi
+- Hết lượt giữa lúc đang gửi: comment gửi xong, giữ mở 1 phút, đóng rồi mới nhường máy
 
-Kết quả `swift test`: **95 test, 0 lỗi**, 1 test live bị bỏ qua.
+Kết quả `swift test`: **93 test, 0 lỗi**, 1 test live bị bỏ qua.

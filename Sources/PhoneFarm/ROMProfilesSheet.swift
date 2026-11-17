@@ -63,7 +63,7 @@ struct ROMProfilesSheet: View {
                         }.disabled(!canMutate || list.profiles.count >= list.maxProfiles)
                         Button("Chạy nhiều profile theo ca nghỉ…") { rotationMode = .restWindows }
                             .buttonStyle(.borderedProminent).disabled(!manager.romCanMutate(device))
-                        Button("Đổi profile mỗi \(Int(ROMProfileRotation.secondsPerProfile / 60)) phút…") { rotationMode = .timed }
+                        Button("Xoay profile theo lượt (~\(Int(ROMProfileRotation.secondsPerProfile / 60)) phút)…") { rotationMode = .turns }
                             .disabled(!manager.romCanMutate(device))
                     }
                     Divider()

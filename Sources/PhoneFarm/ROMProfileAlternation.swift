@@ -1,8 +1,13 @@
 import Foundation
 
-/// Two or more profiles share one phone in three-hour windows; an inactive account's four-hour
-/// rest keeps running. Short pauses within a window do not trigger expensive user switches.
-/// The phone goes to the profile that has waited longest, so every profile gets its turn.
+/// Two or more profiles share one phone. Every profile keeps its own Threads schedule (five promotions,
+/// each followed by one or two ordinary replies, in a three-hour window, then four hours of rest).
+///
+/// - Rest windows (`turnSeconds == nil`): a profile keeps the phone for its whole window; the phone goes
+///   to the profile that has waited longest.
+/// - Turns (`turnSeconds` set): a profile keeps the phone for about that long, for one comment (two if
+///   the next is due in time), then the phone goes to the profile whose next comment is due first. A turn
+///   ends only between comments, never while typing or sending.
 @MainActor
 enum ROMProfileAlternation {
     struct SelectionError: LocalizedError {
@@ -37,6 +42,7 @@ enum ROMProfileAlternation {
         classify: @escaping @MainActor (Error) -> ROMProfileSchedule.FailureScope = { _ in .device },
         schedule: @escaping @MainActor ([ROMProfileSchedule.Entry]) -> Void = { _ in },
         notice: @escaping @MainActor (ROMProfile, String) -> Void = { _, _ in },
+        turnSeconds: TimeInterval? = nil,
         now: @escaping @MainActor () -> Date = { Date() },
         uptime: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         sleepUntil: @escaping @MainActor (Date) async throws -> Void = { until in
@@ -52,6 +58,27 @@ enum ROMProfileAlternation {
         var states: [String: ThreadsLoop.State] = [:]
         var activeID: String?
         var preparingID: String?
+        let mode: ROMProfileRotation.Mode = turnSeconds == nil ? .restWindows : .turns
+
+        /// When this profile's next comment is due (turn mode). A new window starts on arrival.
+        func nextDue(_ state: ThreadsLoop.State) -> Date {
+            if let rest = state.restUntil { return rest }
+            guard let start = state.start, state.nextSlot < state.slots.count else { return .distantPast }
+            return max(start.addingTimeInterval(TimeInterval(state.slots[state.nextSlot].offset)), state.earliestNext)
+        }
+        /// Turn mode: a window with nothing left to send before its deadline rests from that deadline now,
+        /// instead of costing a profile switch just to find that out.
+        func closeFinishedWindows() {
+            guard turnSeconds != nil else { return }
+            for state in states.values where state.restUntil == nil && state.graceEnd == nil {
+                guard let start = state.start else { continue }
+                let deadline = start.addingTimeInterval(TimeInterval(ThreadsLoop.activeSeconds))
+                let next = state.nextSlot < state.slots.count ? nextDue(state) : deadline
+                if next >= deadline || now() >= deadline {
+                    state.restUntil = deadline.addingTimeInterval(TimeInterval(ThreadsLoop.cycleRestSeconds))
+                }
+            }
+        }
 
         /// Turning a profile back on rewrites its saved health; pick that up without restarting.
         func reloadEnabled() {
@@ -70,6 +97,7 @@ enum ROMProfileAlternation {
                 else if activeID == profile.id { phase = .active }
                 else if let retry = health.retryAt, retry > now() { phase = .retrying(at: retry) }
                 else if let rest = state.restUntil, rest > now() { phase = .resting(until: rest) }
+                else if turnSeconds != nil, nextDue(state) > now() { phase = .waiting(until: nextDue(state)) }
                 else { phase = .ready }
                 return .init(id: profile.id, name: profile.name, userID: profile.userID, phase: phase, cycle: state.cycle,
                              counts: state.counts, commentsToday: record.day == today ? record.commentsToday : 0, health: health)
@@ -98,11 +126,14 @@ enum ROMProfileAlternation {
         var lastFinished: String?
         var lastFailure: (id: String, reason: String)?
         func ready(_ profile: ROMProfile) -> Date {
-            let health = records[profile.id]!.health
-            return max(states[profile.id]!.restUntil ?? .distantPast, health.retryAt ?? .distantPast)
+            let health = records[profile.id]!.health, state = states[profile.id]!
+            let due = turnSeconds == nil ? state.restUntil ?? .distantPast : nextDue(state)
+            return max(due, health.retryAt ?? .distantPast)
         }
-        /// A window cut off by a restart: it resumes first, before its deadline passes unused.
+        /// A window cut off by a restart: it resumes first, before its deadline passes unused. Turns pick
+        /// by the next due comment instead, which already serves an overdue window first.
         func hasOpenWindow(_ profile: ROMProfile) -> Bool {
+            guard turnSeconds == nil else { return false }
             let state = states[profile.id]!
             guard let start = state.start, state.restUntil == nil else { return false }
             return start.addingTimeInterval(TimeInterval(ThreadsLoop.activeSeconds)) > now()
@@ -140,6 +171,7 @@ enum ROMProfileAlternation {
         }
         while true {
             try Task.checkCancellation()
+            closeFinishedWindows()
             publish() // Also picks up profiles turned back on.
             let usable = targets.filter { !records[$0.id]!.health.disabled }
             guard !usable.isEmpty else {
@@ -156,13 +188,13 @@ enum ROMProfileAlternation {
             let prepareAt = ready(target).addingTimeInterval(-(changesUser ? preparation : 0))
             if now() < prepareAt {
                 let current = targets.first { $0.id == currentID } ?? target
-                event(.init(profile: current, next: target, switchAt: nil, mode: .restWindows,
+                event(.init(profile: current, next: target, switchAt: nil, mode: mode,
                             wakeAt: prepareAt, preparationSeconds: preparation))
                 publish()
                 try await sleepUntil(prepareAt)
                 continue // Recalculate after sleep/wake or a clock correction.
             }
-            event(.init(profile: target, next: next, switchAt: nil, mode: .restWindows,
+            event(.init(profile: target, next: next, switchAt: nil, mode: mode,
                         preparationSeconds: preparation))
             preparingID = target.id
             publish()
@@ -191,7 +223,7 @@ enum ROMProfileAlternation {
             try Task.checkCancellation()
             // Switching may finish early. This account still cannot post before its own rest ends.
             if now() < ready(target) {
-                event(.init(profile: target, next: target, switchAt: nil, mode: .restWindows,
+                event(.init(profile: target, next: target, switchAt: nil, mode: mode,
                             wakeAt: ready(target), preparationSeconds: preparation))
                 publish()
                 try await sleepUntil(ready(target))
@@ -199,14 +231,23 @@ enum ROMProfileAlternation {
             }
             let state = states[target.id]!
             event(.init(profile: target, next: next,
-                        switchAt: now().addingTimeInterval(TimeInterval(ThreadsLoop.activeSeconds)),
-                        mode: .restWindows, preparationSeconds: preparation))
+                        switchAt: now().addingTimeInterval(turnSeconds ?? TimeInterval(ThreadsLoop.activeSeconds)),
+                        mode: mode, preparationSeconds: preparation))
             activeID = target.id
             publish()
             defer { activeID = nil }
             do {
-                try await runWindow(target, state)
+                if let turnSeconds {
+                    try await ThreadsRunContext.$turnEnd.withValue(now().addingTimeInterval(turnSeconds)) {
+                        try await runWindow(target, state)
+                    }
+                } else {
+                    try await runWindow(target, state)
+                }
                 throw ROMProfileRotation.RotationError.workerStopped
+            } catch is ThreadsLoop.TurnEnded where turnSeconds != nil {
+                try await close(target)
+                lastFinished = target.id
             } catch let rest as ThreadsLoop.CycleRest {
                 guard state.restUntil == rest.until, rest.until > now() else {
                     try await close(target)

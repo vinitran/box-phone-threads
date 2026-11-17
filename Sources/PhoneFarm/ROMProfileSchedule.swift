@@ -33,6 +33,8 @@ enum ROMProfileSchedule {
             case preparing, active
             case ready
             case resting(until: Date)
+            /// Turn mode: its next comment is due then.
+            case waiting(until: Date)
             case retrying(at: Date)
             case disabled
         }
@@ -51,6 +53,7 @@ enum ROMProfileSchedule {
             case .active: return "đang chạy"
             case .ready: return "sẵn sàng"
             case .resting(let until): return "nghỉ đến \(Self.time(until))"
+            case .waiting(let until): return "chờ lượt lúc \(Self.time(until))"
             case .retrying(let at): return "tạm khóa, thử lại lúc \(Self.time(at))"
             case .disabled: return "đã tắt, chờ bật lại"
             }
@@ -73,6 +76,7 @@ enum ROMProfileSchedule {
             case .active: object["phase"] = "active"
             case .ready: object["phase"] = "ready"
             case .resting(let until): object["phase"] = "resting"; object["until"] = ISO8601DateFormatter().string(from: until)
+            case .waiting(let until): object["phase"] = "waiting"; object["until"] = ISO8601DateFormatter().string(from: until)
             case .retrying(let at): object["phase"] = "locked"; object["until"] = ISO8601DateFormatter().string(from: at)
             case .disabled: object["phase"] = "disabled"
             }
