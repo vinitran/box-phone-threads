@@ -19,10 +19,13 @@ theo số profile.
 | Loại | Ví dụ | Xử lý |
 | --- | --- | --- |
 | Lỗi của profile | Proxy không qua kiểm tra (`notProtected`, `proxyTestFailed`, `proxyAuthentication`, `invalidProxy`, `proxyRequired`, `duplicateProxy`), thiếu app, chưa cấu hình được Gboard | Đóng Threads của profile đó, tạm khóa 1 giờ rồi thử chuẩn bị lại. Lỗi 3 lần liên tiếp thì tắt hẳn. Các profile khác chạy tiếp. |
+| Proxy chết giữa khung | Một lượt lỗi, app hỏi IP ra ngoài qua proxy của profile (`proxy.egress`) 2 lần cách 10 giây, cả hai đều không được | Như lỗi của profile: đóng Threads, khóa 1 giờ, profile khác chạy. Slot đã nhận vẫn giữ; khung còn hạn thì chạy tiếp sau khi hết khóa. |
 | Lỗi của máy | Mất adb, ROM engine bận hoặc không rõ kết quả, sai profile, không đóng được worker, lỗi trong khung chạy | Dừng cả luồng như trước. |
 | Chốt an toàn | Hai profile **khác nhau** lỗi liên tiếp (chưa có lần chuẩn bị nào thành công xen giữa) | Coi như máy hoặc mạng có vấn đề, dừng cả luồng. |
 
 - Proxy không qua kiểm tra thì profile đó **không bao giờ** mở Threads; chỉ là các profile khác không bị kéo dừng theo.
+- Kiểm tra proxy (`network.verify`, `proxy.egress`) chỉ đọc. Quá thời gian chờ ở bước này là proxy chậm hoặc chết (`proxyUnreachable`, lỗi của profile), không còn bị coi là "không rõ kết quả" bắt máy phải đối chiếu lại.
+- App đọc danh sách profile mỗi 15 giây. Profile đổi hoặc lớp chặn mạng hỏng thì dừng ngay như cũ; còn **đọc lỗi** thì phải lỗi 3 lần liền mới dừng. Trong lúc đó lớp chặn trên điện thoại vẫn chặn, và lượt nào cũng kiểm tra lại trước khi chạy (thử lại 1 lần sau 5 giây).
 - Chuẩn bị thành công thì xóa số lần lỗi của profile đó.
 - Mọi profile đã chọn đều bị tắt thì dừng và liệt kê lý do từng profile.
 - Bật lại: nút **Bật lại** trên bảng của thẻ máy (có hiệu lực từ lượt kế tiếp, không cần dừng luồng), hoặc bấm chạy lại từ app (chạy từ app coi như bật lại các profile đã chọn). Lối CLI `--run-profiles` **giữ** trạng thái khóa, để một vòng tự khởi động lại không thử mãi profile hỏng.
@@ -64,4 +67,4 @@ Clock giả và callback, không đụng điện thoại hay tài khoản (`ROMP
 - Lưu và đọc qua SQLite thật, tách theo máy; đếm comment trong ngày qua lúc đổi chu kỳ thật; khung quá hạn
 - Profile dở khung chạy tiếp trước; profile vừa bấm Bật lại không bị bảng hiện lại là đã tắt
 
-Kết quả `swift test`: **94 test, 0 lỗi**, 1 test live bị bỏ qua.
+Kết quả `swift test`: **95 test, 0 lỗi**, 1 test live bị bỏ qua.

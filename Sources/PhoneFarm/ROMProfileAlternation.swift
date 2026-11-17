@@ -111,6 +111,33 @@ enum ROMProfileAlternation {
             let closed = await Task.detached { @MainActor in await stopSession(profile) }.value
             guard closed else { throw ROMProfileRotation.RotationError.couldNotStop }
         }
+        /// A failure that belongs to one profile (its proxy, its apps): close its Threads, lock it for an
+        /// hour (off after three in a row) and let another profile take the phone. Two different profiles
+        /// failing back to back points at the phone or its network, so that stops everything.
+        func lock(_ target: ROMProfile, _ error: Error) async throws {
+            currentID = nil
+            var health = records[target.id]!.health
+            health.failures += 1
+            health.reason = error.localizedDescription
+            if health.failures >= ROMProfileSchedule.failuresBeforeDisable {
+                health.disabled = true
+                health.retryAt = nil
+            } else {
+                health.retryAt = now().addingTimeInterval(ROMProfileSchedule.retrySeconds)
+            }
+            records[target.id]!.health = health
+            save(target) // Before closing: if closing fails and everything stops, the lock is still kept.
+            try await close(target)
+            notice(target, health.disabled
+                   ? "\(target.name) lỗi \(health.failures) lần liên tiếp nên đã tắt: \(error.localizedDescription)"
+                   : "\(target.name) tạm khóa đến \(ROMProfileSchedule.Entry.time(health.retryAt!)): \(error.localizedDescription)")
+            if let lastFailure, lastFailure.id != target.id {
+                let other = targets.first { $0.id == lastFailure.id }?.name ?? "Profile khác"
+                throw RepeatedFailures(first: "\(other): \(lastFailure.reason)",
+                                       second: "\(target.name): \(error.localizedDescription)")
+            }
+            lastFailure = (target.id, error.localizedDescription)
+        }
         while true {
             try Task.checkCancellation()
             publish() // Also picks up profiles turned back on.
@@ -150,28 +177,7 @@ enum ROMProfileAlternation {
                 }
                 // The switch may or may not have happened. Make sure nothing runs for this account,
                 // lock only this profile, and let the next one take the phone.
-                currentID = nil
-                var health = records[target.id]!.health
-                health.failures += 1
-                health.reason = error.localizedDescription
-                if health.failures >= ROMProfileSchedule.failuresBeforeDisable {
-                    health.disabled = true
-                    health.retryAt = nil
-                } else {
-                    health.retryAt = now().addingTimeInterval(ROMProfileSchedule.retrySeconds)
-                }
-                records[target.id]!.health = health
-                save(target) // Before closing: if closing fails and everything stops, the lock is still kept.
-                try await close(target)
-                notice(target, health.disabled
-                       ? "\(target.name) lỗi \(health.failures) lần liên tiếp nên đã tắt: \(error.localizedDescription)"
-                       : "\(target.name) tạm khóa đến \(ROMProfileSchedule.Entry.time(health.retryAt!)): \(error.localizedDescription)")
-                if let lastFailure, lastFailure.id != target.id {
-                    let other = targets.first { $0.id == lastFailure.id }?.name ?? "Profile khác"
-                    throw RepeatedFailures(first: "\(other): \(lastFailure.reason)",
-                                           second: "\(target.name): \(error.localizedDescription)")
-                }
-                lastFailure = (target.id, error.localizedDescription)
+                try await lock(target, error)
                 continue
             }
             preparingID = nil
@@ -209,8 +215,15 @@ enum ROMProfileAlternation {
                 try await close(target)
                 lastFinished = target.id
             } catch {
-                try? await close(target)
-                throw error
+                activeID = nil
+                if error is CancellationError || Task.isCancelled || classify(error) != .profile {
+                    try? await close(target)
+                    throw error
+                }
+                // Its proxy stopped working mid-window. Slots it claimed stay claimed; the window resumes
+                // after the lock if it is still open.
+                try await lock(target, error)
+                continue
             }
             activeID = nil
             publish()

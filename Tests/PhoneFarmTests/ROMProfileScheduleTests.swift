@@ -335,4 +335,34 @@ final class ROMProfileScheduleTests: XCTestCase {
         } catch Stop.done {}
         XCTAssertEqual(entries.first { $0.id == a.id }?.phase, .ready)
     }
+
+    func testProxyDyingMidWindowLocksOnlyThatProfileAndItsWindowResumesLater() async throws {
+        let a = profile(10), b = profile(11), clock = Clock(), memory = MemoryStore()
+        var windows: [String] = [], closed: [String] = [], aDies = true
+        do {
+            try await ROMProfileAlternation.run(profiles: [a, b], startingAt: a.id, prepare: { _ in
+                if windows.count == 3 { throw Stop.done }
+            }, runWindow: { profile, state in
+                windows.append(profile.id)
+                if profile.id == a.id && aDies {
+                    aDies = false
+                    state.beginIfNeeded(at: clock.date) { ThreadsLoop.makePlan { $0.lowerBound } }
+                    state.nextSlot = 2
+                    clock.advance(1800)
+                    throw ProxyDown()
+                }
+                if profile.id == a.id {
+                    XCTAssertEqual(state.nextSlot, 2, "A resumes its own window; claimed slots stay claimed")
+                }
+                clock.advance(TimeInterval(ThreadsLoop.activeSeconds))
+                state.restUntil = clock.date.addingTimeInterval(TimeInterval(ThreadsLoop.cycleRestSeconds))
+                throw ThreadsLoop.CycleRest(until: state.restUntil!)
+            }, stopSession: { closed.append($0.id); return true }, event: { _ in },
+               store: memory.store, classify: { $0 is ProxyDown ? .profile : .device },
+               now: { clock.date }, uptime: { 0 }, sleepUntil: { clock.date = max(clock.date, $0) })
+            XCTFail("Must stop")
+        } catch Stop.done {}
+        XCTAssertEqual(windows, [a.id, b.id, a.id])
+        XCTAssertEqual(closed.first, a.id, "A's Threads is closed as soon as its proxy fails")
+    }
 }

@@ -31,6 +31,10 @@ final class DeviceManager: ObservableObject {
     @Published var manualDevices: Set<String> = []
     private var romGenerations: [String: Int] = [:]
     private var romLastPoll: [String: Date] = [:]
+    /// Background profile-list checks that failed in a row. One adb or engine hiccup must not stop a run.
+    private var romPollFailures: [String: Int] = [:]
+    /// Set when a failed round found the active profile's proxy without internet.
+    private var romProxyDown: Set<String> = []
     private var identitiesChecked: Set<String> = []
 
     enum TetherState: Equatable {
@@ -735,6 +739,7 @@ final class DeviceManager: ObservableObject {
             guard self.devices.contains(where: { $0.serial == device.serial && $0.isReady }) else {
                 throw ThreadsLaunchError(errorDescription: "Điện thoại đang ngắt kết nối ADB.")
             }
+            if self.romProxyDown.remove(device.id) != nil { throw ProfileProxyDown() }
             if let reason = self.proxyBlockReason(device) {
                 // A tunnel that is reconnecting or dropped can come back; only a phone without a proxy stops the loop.
                 switch self.tether[device.id] {
@@ -746,7 +751,12 @@ final class DeviceManager: ObservableObject {
                 let session = try ROMRuntime.shared.session(device.serial)
                 if let session, let adb = ToolPaths.adb() {
                     try await ROMRuntime.checkForeground(session, adb: adb, serial: device.serial)
-                    let current = try await ROMProfilesClient(adb: adb, serial: device.serial).list()
+                    let client = ROMProfilesClient(adb: adb, serial: device.serial)
+                    let current: ROMProfileList
+                    do { current = try await client.list() } catch {
+                        try await Task.sleep(for: .seconds(5)) // One hiccup must not end the whole run.
+                        current = try await client.list()
+                    }
                     guard current.active?.id == session.profileID, current.networkGuard?.protects(session.userID) == true else { throw ROMError.wrongProfile }
                 }
             } catch { throw ThreadsStopError(errorDescription: error.localizedDescription) }
@@ -779,7 +789,15 @@ final class DeviceManager: ObservableObject {
             guard result.status == 0 else { throw ThreadsLaunchError(errorDescription: "Chưa đóng được Threads để nghỉ.") }
         }, recover: { reason in
             if self.romDevices.contains(device.id) {
-                _ = await self.forceStopThreads(device, expectedUser: self.threadsSessions[device.id]?.userID)
+                let user = self.threadsSessions[device.id]?.userID
+                _ = await self.forceStopThreads(device, expectedUser: user)
+                // A dead proxy fails every retry. Find out now instead of spending the window on it.
+                if yieldAtCycleRest, let user, let adb = ToolPaths.adb(),
+                   await !self.romProxyReachable(adb: adb, serial: device.serial, user: user) {
+                    DiagnosticLog.record("Proxy không ra internet", reason: reason,
+                                         raw: "User \(user): proxy.egress thất bại 2 lần liền sau một lượt lỗi.", serial: device.serial)
+                    self.romProxyDown.insert(device.id)
+                }
                 return
             }
             guard let adb = ToolPaths.adb() else { return }
@@ -979,10 +997,18 @@ extension DeviceManager {
         romProfiles[device.id] = list
         guard let active = list.active, active.proxy?.enforced == true,
               list.networkGuard?.protects(active.userID) == true else { throw ROMError.notProtected }
-        let verified = try await client.call(ROMRequest(operation: "network.verify", userId: active.userID), timeout: 90)
-        guard verified.passed else { throw ROMError.notProtected }
-        let egress = try await client.call(ROMRequest(operation: "proxy.egress", userId: active.userID), timeout: 60)
-        guard let ip = egress.egressIP else { throw ROMError.notProtected }
+        let ip: String
+        do {
+            let verified = try await client.call(ROMRequest(operation: "network.verify", userId: active.userID), timeout: 90)
+            guard verified.passed else { throw ROMError.notProtected }
+            let egress = try await client.call(ROMRequest(operation: "proxy.egress", userId: active.userID), timeout: 60)
+            guard let egressIP = egress.egressIP else { throw ROMError.proxyUnreachable }
+            ip = egressIP
+        } catch ROMError.resultUnknown, ROMError.invalidResponse {
+            // Both checks only read. A timeout here is a slow or dead proxy, not an engine change that
+            // needs reconciling; the guard keeps blocking traffic either way.
+            throw ROMError.proxyUnreachable
+        }
         let final = try await client.list()
         guard final.active?.id == active.id, final.networkGuard?.protects(active.userID) == true else { throw ROMError.wrongProfile }
         romProfiles[device.id] = final
@@ -1070,6 +1096,7 @@ extension DeviceManager {
                 do {
                     let list = try await ROMProfilesClient(adb: adb, serial: device.serial).list()
                     guard !romBusy.contains(device.id), romGenerations[device.id, default: 0] == generation else { return }
+                    romPollFailures[device.id] = 0
                     let previous = romProfiles[device.id]?.active
                     romProfiles[device.id] = list
                     if previous != list.active || list.networkGuard?.protects(list.activeUser) != true {
@@ -1080,6 +1107,11 @@ extension DeviceManager {
                     }
                 } catch {
                     guard !romBusy.contains(device.id), romGenerations[device.id, default: 0] == generation else { return }
+                    // A changed profile or a broken network guard above stops at once. A failed read only
+                    // stops after three in a row (about a minute): the guard keeps blocking on the phone
+                    // meanwhile, and every round checks it again before it starts.
+                    romPollFailures[device.id, default: 0] += 1
+                    guard romPollFailures[device.id, default: 0] >= Self.pollFailuresBeforeStop else { return }
                     romVerified.remove(device.id)
                     ROMRuntime.shared.set(device.serial, managed: true, session: nil)
                     stopThreadsByID(device.id)
@@ -1191,11 +1223,29 @@ extension DeviceManager {
     /// A profile that cannot run (its proxy, its apps, its keyboard) is locked alone; anything about the
     /// phone, the ROM engine or an unknown result stops every profile, as before.
     static func failureScope(_ error: Error) -> ROMProfileSchedule.FailureScope {
-        if error is ProfileNotReady { return .profile }
+        if error is ProfileNotReady || error is ProfileProxyDown { return .profile }
         switch error as? ROMError {
-        case .invalidProxy, .proxyRequired, .proxyTestFailed, .duplicateProxy, .proxyAuthentication, .notProtected: return .profile
+        case .invalidProxy, .proxyRequired, .proxyTestFailed, .duplicateProxy, .proxyAuthentication, .notProtected, .proxyUnreachable:
+            return .profile
         default: return .device
         }
+    }
+
+    nonisolated static let pollFailuresBeforeStop = 3
+
+    /// The active profile's proxy has no internet during a window; only this profile is locked.
+    struct ProfileProxyDown: LocalizedError, ThreadsLoopStop {
+        var errorDescription: String? { ROMError.proxyUnreachable.localizedDescription }
+    }
+
+    /// Two egress reads ten seconds apart, so one slow answer does not count as a dead proxy.
+    func romProxyReachable(adb: URL, serial: String, user: Int) async -> Bool {
+        let client = ROMProfilesClient(adb: adb, serial: serial)
+        for attempt in 0..<2 {
+            if attempt > 0 { try? await Task.sleep(for: .seconds(10)) }
+            if (try? await client.call(ROMRequest(operation: "proxy.egress", userId: user), timeout: 60))?.egressIP != nil { return true }
+        }
+        return false
     }
 
     /// Something only this profile lacks: an app, a signed-in keyboard setup.
@@ -1230,6 +1280,7 @@ extension DeviceManager {
         threadsSessions.removeValue(forKey: device.id)
         ROMRuntime.shared.set(device.serial, managed: true, session: nil)
         romVerified.remove(device.id)
+        romProxyDown.remove(device.id)
         let client = ROMProfilesClient(adb: adb, serial: device.serial)
         do {
             let before = try await client.list()
