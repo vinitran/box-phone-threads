@@ -2,19 +2,21 @@ import Foundation
 
 @MainActor
 enum ROMProfileRotation {
-    nonisolated static let secondsPerProfile: TimeInterval = 300
+    /// Default visit length in the timed mode; the CLI can set another (`--rotate-profiles MINUTES …`).
+    nonisolated static let secondsPerProfile: TimeInterval = 15 * 60
+    nonisolated static let minutesRange = 5...180
 
     enum Mode: String, CaseIterable, Identifiable {
-        case restWindows, fiveMinutes
+        case restWindows, timed
         var id: Self { self }
-        var title: String { self == .restWindows ? "Nhiều profile · theo ca nghỉ" : "Đổi mỗi 5 phút" }
+        var title: String { self == .restWindows ? "Nhiều profile · theo ca nghỉ" : "Đổi mỗi \(Int(ROMProfileRotation.secondsPerProfile / 60)) phút" }
     }
 
     struct Status {
         let profile: ROMProfile
         let next: ROMProfile
         let switchAt: Date?
-        var mode: Mode = .fiveMinutes
+        var mode: Mode = .timed
         var wakeAt: Date? = nil
         var preparationSeconds: TimeInterval? = nil
     }

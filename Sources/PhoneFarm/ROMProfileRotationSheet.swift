@@ -24,7 +24,7 @@ struct ROMProfileRotationSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(fixedMode == .restWindows ? "Chạy nhiều profile theo ca nghỉ" : fixedMode == .fiveMinutes ? "Đổi profile mỗi 5 phút" : "Tự động đổi profile")
+            Text(fixedMode == .restWindows ? "Chạy nhiều profile theo ca nghỉ" : fixedMode == .timed ? "Đổi profile mỗi \(Int(ROMProfileRotation.secondsPerProfile / 60)) phút" : "Tự động đổi profile")
                 .font(.title2.weight(.semibold))
             if fixedMode == nil {
                 Picker("Kịch bản", selection: $mode) {
@@ -35,7 +35,7 @@ struct ROMProfileRotationSheet: View {
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Text(mode == .restWindows
                  ? "Mỗi profile chạy khung 3 giờ rồi nghỉ 4 giờ; máy chuyển cho profile đã chờ lâu nhất. Không đổi ở các khoảng chờ ngắn giữa comment. Nếu mọi profile còn nghỉ thì giữ nguyên máy; đo thời gian chuyển để chuẩn bị sớm cho ca tiếp theo. Lịch được lưu lại nên tắt app hay khởi động lại máy vẫn chạy tiếp đúng giờ nghỉ."
-                 : "Hết 5 phút sẽ ngắt lượt đang chạy, đóng Threads rồi chuyển sang profile tiếp theo và lặp lại. Thời gian sao lưu/chuyển profile không tính vào 5 phút chạy.")
+                 : "Hết \(Int(ROMProfileRotation.secondsPerProfile / 60)) phút sẽ ngắt lượt đang chạy, đóng Threads rồi chuyển sang profile tiếp theo và lặp lại. Thời gian sao lưu/chuyển profile không tính vào thời gian chạy.")
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {

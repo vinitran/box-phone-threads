@@ -1143,7 +1143,7 @@ extension DeviceManager {
     /// `resetHealth`: starting from the app counts as turning the chosen profiles back on. The headless
     /// launcher keeps saved lockouts so a restart loop cannot keep retrying a broken profile.
     func runRotatingThreads(_ device: AndroidDevice, profileIDs: Set<String>, mode: ROMProfileRotation.Mode = .restWindows,
-                            resetHealth: Bool = true) {
+                            resetHealth: Bool = true, visitSeconds: TimeInterval = ROMProfileRotation.secondsPerProfile) {
         guard romCanMutate(device), romDevices.contains(device.id), !romNeedsReconcile.contains(device.id),
               let list = romProfiles[device.id] else { return }
         let selected = list.profiles.filter { profileIDs.contains($0.id) }
@@ -1207,7 +1207,7 @@ extension DeviceManager {
                             let state = states[profile.id] ?? ThreadsLoop.State()
                             states[profile.id] = state
                             try await runWindow(profile, state)
-                        }, stopSession: stopSession, event: event)
+                        }, stopSession: stopSession, event: event, duration: visitSeconds)
                 }
             } catch {
                 let closed = await Task.detached { @MainActor in

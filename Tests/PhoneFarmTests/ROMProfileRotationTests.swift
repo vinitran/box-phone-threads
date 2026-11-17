@@ -18,7 +18,7 @@ final class ROMProfileRotationTests: XCTestCase {
                                          routing: "enforced", transport: "device", authenticated: true))
     }
 
-    func testFiveMinuteDeadlineWrapsOnlyAfterWorkerUnwindsAndFinalClose() async throws {
+    func testTimedDeadlineWrapsOnlyAfterWorkerUnwindsAndFinalClose() async throws {
         let a = profile(10), b = profile(11), h = Harness()
         var visits: [Int] = []
         do {
@@ -34,7 +34,7 @@ final class ROMProfileRotationTests: XCTestCase {
                 h.started = false
                 visits.append(target.userID)
             }, runSession: { target, deadline in
-                XCTAssertEqual(deadline.timeIntervalSince(h.clock), 300)
+                XCTAssertEqual(deadline.timeIntervalSince(h.clock), ROMProfileRotation.secondsPerProfile)
                 XCTAssertEqual(ThreadsRunContext.deadline, deadline)
                 h.started = true
                 await withCheckedContinuation { h.release = $0 }
@@ -46,14 +46,14 @@ final class ROMProfileRotationTests: XCTestCase {
                 h.release?.resume(); h.release = nil
                 return true
             }, event: { status in
-                if let until = status.switchAt { XCTAssertEqual(until.timeIntervalSince(h.clock), 300) }
+                if let until = status.switchAt { XCTAssertEqual(until.timeIntervalSince(h.clock), ROMProfileRotation.secondsPerProfile) }
             }, now: { h.clock }, sleepUntil: { deadline in
                 while !h.started { await Task.yield() }
                 h.clock = deadline
             })
         } catch Stop.done {}
         XCTAssertEqual(visits, [11, 10])
-        XCTAssertEqual(h.clock.timeIntervalSince1970, 600)
+        XCTAssertEqual(h.clock.timeIntervalSince1970, 2 * ROMProfileRotation.secondsPerProfile)
         XCTAssertTrue(h.cancelledWorker)
     }
 

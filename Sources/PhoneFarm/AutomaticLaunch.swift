@@ -6,12 +6,20 @@ struct AutomaticLaunchRequest: Equatable {
     static let maxProfiles = 16
     let serial: String
     let users: [Int]
+    /// nil: rest windows (3 hours on, 4 hours rest). A number: switch profile every this many minutes.
+    var minutes: Int? = nil
     struct Invalid: LocalizedError {
         var errorDescription: String? {
-            "Dùng --run-profiles SERIAL USER_A USER_B [USER_C …] (hoặc --run-two-profiles SERIAL USER_A USER_B); mật khẩu mở app gửi riêng qua stdin."
+            "Dùng --run-profiles SERIAL USER_A USER_B [USER_C …] (theo ca nghỉ), --rotate-profiles PHÚT SERIAL USER_A USER_B [USER_C …] (đổi profile mỗi PHÚT phút, 5–180) hoặc --run-two-profiles SERIAL USER_A USER_B; mật khẩu mở app gửi riêng qua stdin."
         }
     }
     static func parse(_ arguments: [String]) throws -> Self? {
+        if arguments.first == "--rotate-profiles" {
+            guard arguments.count >= 2, let minutes = Int(arguments[1]), ROMProfileRotation.minutesRange.contains(minutes),
+                  var request = try parse(["--run-profiles"] + arguments.dropFirst(2)) else { throw Invalid() }
+            request.minutes = minutes
+            return request
+        }
         guard let flag = arguments.first, flag == "--run-two-profiles" || flag == "--run-profiles" else { return nil }
         let users = arguments.dropFirst(2).compactMap { Int($0) }.filter { $0 >= 0 }
         guard arguments.count >= 4,
@@ -33,7 +41,8 @@ enum AutomaticLaunch {
         let object: [String: Any] = [
             "phase": phase, "pid": ProcessInfo.processInfo.processIdentifier,
             "version": AppResources.version,
-            "serial": request.serial, "users": request.users, "mode": "restWindows",
+            "serial": request.serial, "users": request.users, "mode": request.minutes == nil ? "restWindows" : "timed",
+            "minutes": request.minutes ?? 0,
             "activeUser": device.flatMap { manager.romProfiles[$0.id]?.activeUser } ?? -1,
             "running": device.map { manager.runningThreads.contains($0.id) } ?? false,
             "progress": device.flatMap { manager.activities[$0.id]?.progress.message } ?? "",
@@ -61,7 +70,9 @@ enum AutomaticLaunch {
                         let targets = list.profiles.filter { request.users.contains($0.userID) }
                         guard targets.count == request.users.count else { throw AutomaticLaunchRequest.Invalid() }
                         _ = try ROMProfileRotation.ordered(targets, startingAt: list.active?.id)
-                        manager.runRotatingThreads(device, profileIDs: Set(targets.map(\.id)), mode: .restWindows, resetHealth: false)
+                        manager.runRotatingThreads(device, profileIDs: Set(targets.map(\.id)),
+                                                  mode: request.minutes == nil ? .restWindows : .timed, resetHealth: false,
+                                                  visitSeconds: TimeInterval((request.minutes ?? 15) * 60))
                         started = manager.runningThreads.contains(device.id)
                         break
                     }

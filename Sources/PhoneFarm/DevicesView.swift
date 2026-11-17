@@ -489,7 +489,7 @@ private struct DeviceCard: View {
                 Button("Chạy nhiều profile theo ca nghỉ…") { rotationMode = .restWindows }
                     .buttonStyle(.borderedProminent).disabled(!canUse || isRunning || !manager.romCanMutate(device))
                     .help("Chọn từ hai profile trở lên: mỗi profile chạy khung 3 giờ rồi nghỉ 4 giờ, profile khác dùng máy trong lúc đó. Profile lỗi bị tạm khóa riêng.")
-                Button("Đổi profile mỗi 5 phút…") { rotationMode = .fiveMinutes }
+                Button("Đổi profile mỗi \(Int(ROMProfileRotation.secondsPerProfile / 60)) phút…") { rotationMode = .timed }
                     .buttonStyle(.bordered).disabled(!canUse || isRunning || !manager.romCanMutate(device))
             }
             let updatingProfile = manager.updatingProfile.contains(device.id)
