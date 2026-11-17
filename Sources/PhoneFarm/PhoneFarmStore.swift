@@ -164,6 +164,12 @@ final class PhoneFarmStore {
                 settings.replyPrompts = try ThreadsSettings.bundledPrompts()
                 try saveThreadsSettings(settings)
             }
+            // A database copied from another machine keeps that machine's absolute image folder. Use this
+            // machine's own folder when the saved one is missing here (the saved path is kept unchanged).
+            if !FileManager.default.fileExists(atPath: (settings.imageFolder as NSString).expandingTildeInPath) {
+                let local = Self.databaseURL.deletingLastPathComponent().appendingPathComponent("threads-images", isDirectory: true)
+                if FileManager.default.fileExists(atPath: local.path) { settings.imageFolder = local.path }
+            }
             return settings
         }
         let settings = try ThreadsSettings.defaults().validated()

@@ -74,6 +74,10 @@ struct ThreadsSettings: Codable, Equatable {
     }
 
     func images() throws -> [URL] {
+        var isFolder: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: imageFolder, isDirectory: &isFolder), isFolder.boolValue else {
+            throw SettingsError("Không tìm thấy thư mục ảnh \(imageFolder). Chọn lại thư mục ảnh trong cài đặt Threads.")
+        }
         let files = try FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: imageFolder, isDirectory: true),
                                                                 includingPropertiesForKeys: [.isRegularFileKey], options: .skipsHiddenFiles)
             .filter { ["png", "jpg", "jpeg", "webp"].contains($0.pathExtension.lowercased()) }

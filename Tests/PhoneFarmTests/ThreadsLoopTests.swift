@@ -250,4 +250,11 @@ final class ThreadsLoopTests: XCTestCase {
         })
         XCTAssertNil(result.like)
     }
+
+    func testMissingImageFolderSaysWhichFolder() throws {
+        let settings = ThreadsSettings(topics: "x", replyPrompt: "x", imageFolder: "/no/such/phone-farm-images", replyPrompts: nil)
+        XCTAssertThrowsError(try settings.images()) {
+            XCTAssertTrue($0.localizedDescription.contains("/no/such/phone-farm-images"), $0.localizedDescription)
+        }
+    }
 }
