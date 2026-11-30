@@ -709,7 +709,9 @@ final class DeviceManager: ObservableObject {
 
     private func executeThreadsLoop(_ device: AndroidDevice) async {
         defer { finishThreadsTask(device) }
-        do { try await runThreadsLoopBody(device) }
+        // A phone pressed to run Threads on its own behaves as one profile of a rotation run: the same window
+        // policy (10 comments, 35 minutes of browsing, two-hour rest) and the same browsing between comments.
+        do { try await runThreadsLoopBody(device, browsing: BrowseSession(), policy: .rotation) }
         catch {
             updateThreadsActivity(device, progress: DeviceProgress(message: Task.isCancelled ? "Đã dừng chu kỳ Threads." : error.localizedDescription),
                                   hasIssue: !Task.isCancelled)
