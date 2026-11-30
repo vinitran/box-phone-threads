@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Phone Farm · Đăng nhập</title>
+  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="login.css">
+</head>
+<body class="login">
+  <form class="login-card" id="loginForm">
+    <h1>Phone Farm</h1>
+    <p>Xem và điều khiển điện thoại từ xa.</p>
+    <label for="password">Mật khẩu</label>
+    <input type="password" id="password" autocomplete="current-password" required autofocus>
+    <p class="form-error" id="loginError" hidden></p>
+    <button type="submit" class="button">Đăng nhập</button>
+  </form>
+  <script type="module" src="login.js"></script>
+</body>
+</html>

@@ -18,24 +18,25 @@ struct ROMProfileRotationSheet: View {
 
     private var profiles: [ROMProfile] { manager.romProfiles[device.id]?.profiles ?? [] }
     private var validSelection: Bool {
-        selected.count >= 2
-            && (try? ROMProfileRotation.ordered(profiles.filter { selected.contains($0.id) }, startingAt: nil)) != nil
+        let minimum = mode == .turns ? 1 : 2
+        return selected.count >= minimum
+            && (try? ROMProfileRotation.ordered(profiles.filter { selected.contains($0.id) }, startingAt: nil, minimum: minimum)) != nil
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(fixedMode == .restWindows ? "Chạy nhiều profile theo ca nghỉ" : fixedMode == .turns ? "Xoay theo lượt · ~\(Int(ROMProfileRotation.secondsPerProfile / 60)) phút mỗi profile" : "Tự động đổi profile")
+            Text(fixedMode == .restWindows ? "Chạy nhiều profile theo ca nghỉ" : fixedMode == .turns ? "Luân phiên nhiều profile" : "Tự động đổi profile")
                 .font(.title2.weight(.semibold))
             if fixedMode == nil {
                 Picker("Kịch bản", selection: $mode) {
                     ForEach(ROMProfileRotation.Mode.allCases) { mode in Text(mode.title).tag(mode) }
                 }.pickerStyle(.segmented)
             }
-            Text("Dùng cùng logic Chạy Threads: lịch 5 lượt giới thiệu trong 3 giờ, xen kẽ 1–2 reply thông thường rồi nghỉ 4 giờ. Mỗi profile chỉ thực hiện lượt khi đang hoạt động; lịch được giữ khi chuyển qua lại.")
+            Text("Mỗi profile một khung tối đa 2 giờ: tối đa 10 comment (5 giới thiệu, mỗi lần theo sau 1 thông thường) và 35 phút lướt feed; chạm giới hạn nào trước thì đóng Threads và nghỉ 2 giờ từ lúc đó (hết 2 giờ cũng nghỉ 2 giờ). Mỗi profile chỉ thực hiện lượt khi đang hoạt động; lịch được giữ khi chuyển qua lại.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Text(mode == .restWindows
-                 ? "Mỗi profile chạy khung 3 giờ rồi nghỉ 4 giờ; máy chuyển cho profile đã chờ lâu nhất. Không đổi ở các khoảng chờ ngắn giữa comment. Nếu mọi profile còn nghỉ thì giữ nguyên máy; đo thời gian chuyển để chuẩn bị sớm cho ca tiếp theo. Lịch được lưu lại nên tắt app hay khởi động lại máy vẫn chạy tiếp đúng giờ nghỉ."
-                 : "Mỗi lượt khoảng \(Int(ROMProfileRotation.secondsPerProfile / 60)) phút: chuyển profile và kiểm tra proxy, Gboard; comment theo lịch riêng của profile (đọc bài trước khi reply), thêm comment thứ hai nếu đã đủ khoảng cách và còn thời gian; giữ Threads mở 1 phút sau khi gửi rồi đóng. Không bao giờ đổi khi đang gõ hoặc gửi. Máy đi tới profile có comment đến lịch sớm nhất, bỏ qua profile đang nghỉ; nếu chưa profile nào đến lịch thì không đổi. Lịch được lưu lại như chế độ theo ca nghỉ.")
+                 ? "Mỗi profile chạy hết khung của mình rồi nghỉ; máy chuyển cho profile đã chờ lâu nhất. Không đổi ở các khoảng chờ ngắn giữa comment. Nếu mọi profile còn nghỉ thì giữ nguyên máy; đo thời gian chuyển để chuẩn bị sớm cho ca tiếp theo. Lịch được lưu lại nên tắt app hay khởi động lại máy vẫn chạy tiếp đúng giờ nghỉ."
+                 : "Mỗi lượt dài theo số profile đang được chạy (không nghỉ, không khóa): \(ROMProfileRotation.turnLabel), và không ngắn hơn 6 lần thời gian đổi profile đo được. Trong lượt: chuyển profile, kiểm tra proxy và Gboard, rồi lướt feed và bình luận xen kẽ: 35 phút lướt của khung chia đều cho các bình luận còn lại (khoảng 3,5 phút trước mỗi bình luận, cách nhau ít nhất 3 phút), giữ Threads mở cả lượt. Hết lượt thì làm xong thao tác đang dở, đóng Threads và tiến trình điều khiển rồi mới đổi. Lượt tiếp theo: profile vừa hết nghỉ, rồi profile có comment đến hạn, rồi profile lâu chưa chạy nhất; bỏ qua profile đang nghỉ, nếu tất cả đang nghỉ thì máy chờ. Profile chỉ còn vài phút dùng được trong khung thì kết thúc khung luôn thay vì đổi sang. Có thể chọn 1 profile.")
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
@@ -57,13 +58,13 @@ struct ROMProfileRotationSheet: View {
                     }
                 }.padding(4)
             }.frame(minHeight: 150, maxHeight: 270)
-            Text("Chọn ít nhất 2 profile. Cài Gboard/Threads/Instagram và đăng nhập tài khoản riêng trước. Mỗi profile cần proxy riêng, kể cả Owner. "
+            Text((mode == .turns ? "Chọn ít nhất 1 profile. " : "Chọn ít nhất 2 profile. ") + "Cài Gboard/Threads/Instagram và đăng nhập tài khoản riêng trước. Mỗi profile cần proxy riêng, kể cả Owner. "
                  + "Profile lỗi proxy, thiếu app hoặc Gboard bị tạm khóa 1 giờ rồi thử lại, lỗi 3 lần liên tiếp thì tắt; các profile khác vẫn chạy. Hai profile khác nhau lỗi liên tiếp, hoặc lỗi của máy, thì dừng cả luồng.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button("Đóng") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
-                Button(mode == .restWindows ? "Chạy \(selected.count) profile theo ca nghỉ" : "Xoay \(selected.count) profile theo lượt") {
+                Button(mode == .restWindows ? "Chạy \(selected.count) profile theo ca nghỉ" : "Luân phiên \(selected.count) profile") {
                     manager.runRotatingThreads(device, profileIDs: selected, mode: mode)
                     if manager.runningThreads.contains(device.id) { dismiss() }
                 }.buttonStyle(.borderedProminent)

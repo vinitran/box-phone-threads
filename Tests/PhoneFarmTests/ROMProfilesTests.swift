@@ -104,6 +104,17 @@ final class ROMProfilesTests: XCTestCase {
         }
     }
 
+    func testProxySendsItsIPv4SoThePhoneNeedsNoDNS() throws {
+        let pinned = try ROMProxyConfiguration(host: "proxy.example.com", port: "3128", username: "u", password: "p",
+                                               resolve: { $0 == "proxy.example.com" ? "203.0.113.9" : nil })
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(pinned)) as? [String: Any])
+        XCTAssertEqual(object["serverIp"] as? String, "203.0.113.9")
+        let unresolved = try ROMProxyConfiguration(host: "proxy.example.com", port: "3128", username: "u", password: "p", resolve: { _ in nil })
+        let plain = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(unresolved)) as? [String: Any])
+        XCTAssertNil(plain["serverIp"])
+        XCTAssertEqual(ROMProxyConfiguration.resolveIPv4("127.0.0.1"), "127.0.0.1")
+    }
+
     func testProxyCredentialsStayInJSONAndErrorsAreRedacted() async throws {
         let proxy = try ROMProxyConfiguration(host: "proxy.example.com", port: "3128", username: "username-sentinel", password: "secret-sentinel'$(test)")
         let responses = Responses([result(#"{"ok":false,"apiVersion":1,"errorCode":"DEVICE_ERROR","error":"secret-sentinel"}"#, status: 1)])

@@ -6,18 +6,32 @@ struct AutomaticLaunchRequest: Equatable {
     static let maxProfiles = 16
     let serial: String
     let users: [Int]
-    /// nil: rest windows (a profile keeps the phone for its 3-hour window). A number: turns of about this many minutes.
-    var minutes: Int? = nil
+    /// nil: rest windows (a profile keeps the phone for its whole window). Otherwise turns: by how many
+    /// profiles may run ("auto"), or of this many minutes or a random length within "15-20".
+    var turns: ROMProfileRotation.TurnLength? = nil
+    var minutes: Int? {
+        if case .fixed(let range) = turns { return Int(range.lowerBound / 60) }
+        return nil
+    }
+    var maxMinutes: Int? {
+        if case .fixed(let range) = turns, range.upperBound != range.lowerBound { return Int(range.upperBound / 60) }
+        return nil
+    }
     struct Invalid: LocalizedError {
         var errorDescription: String? {
-            "Dùng --run-profiles SERIAL USER_A USER_B [USER_C …] (theo ca nghỉ), --rotate-profiles PHÚT SERIAL USER_A USER_B [USER_C …] (xoay theo lượt, mỗi lượt khoảng PHÚT phút, 5–60) hoặc --run-two-profiles SERIAL USER_A USER_B; mật khẩu mở app gửi riêng qua stdin."
+            "Dùng --run-profiles SERIAL USER_A USER_B [USER_C …] (theo ca nghỉ), --rotate-profiles auto|PHÚT SERIAL USER_A [USER_B …] (luân phiên theo lượt: auto = 45–60 phút với 1–2 profile, 25–40 với 3–4, 15–25 từ 5; hoặc PHÚT cố định, hoặc ngẫu nhiên trong khoảng như 15-20, 5–60) hoặc --run-two-profiles SERIAL USER_A USER_B; mật khẩu mở app gửi riêng qua stdin."
         }
     }
     static func parse(_ arguments: [String]) throws -> Self? {
         if arguments.first == "--rotate-profiles" {
-            guard arguments.count >= 2, let minutes = Int(arguments[1]), ROMProfileRotation.minutesRange.contains(minutes),
-                  var request = try parse(["--run-profiles"] + arguments.dropFirst(2)) else { throw Invalid() }
-            request.minutes = minutes
+            // Turns may run a single profile ("--rotate-profiles 15-20 SERIAL 18"); give the parser a second
+            // user to check the shape, then drop it again.
+            let single = arguments.count == 4
+            guard arguments.count >= 2, let turns = turnLength(arguments[1]),
+                  var request = try parse(["--run-profiles"] + arguments.dropFirst(2) + (single ? [String(Int(arguments[3]).map { $0 + 1 } ?? -1)] : []))
+            else { throw Invalid() }
+            if single { request = .init(serial: request.serial, users: [request.users[0]]) }
+            request.turns = turns
             return request
         }
         guard let flag = arguments.first, flag == "--run-two-profiles" || flag == "--run-profiles" else { return nil }
@@ -27,6 +41,20 @@ struct AutomaticLaunchRequest: Equatable {
               arguments[1].range(of: #"^[A-Za-z0-9_.:-]{1,128}$"#, options: .regularExpression) != nil,
               users.count == arguments.count - 2, users.count <= maxProfiles, Set(users).count == users.count else { throw Invalid() }
         return .init(serial: arguments[1], users: users)
+    }
+
+    /// "auto" (by how many profiles may run), "15" or "15-20".
+    static func turnLength(_ text: String) -> ROMProfileRotation.TurnLength? {
+        if text == "auto" { return .byProfiles }
+        return turnMinutes(text).map { .fixed(TimeInterval($0.lowerBound * 60)...TimeInterval($0.upperBound * 60)) }
+    }
+
+    /// "15" or "15-20" (both ends within `ROMProfileRotation.minutesRange`).
+    static func turnMinutes(_ text: String) -> ClosedRange<Int>? {
+        let parts = text.split(separator: "-", omittingEmptySubsequences: false).map { Int($0) }
+        guard (1...2).contains(parts.count), let low = parts.first ?? nil, let high = parts.last ?? nil, low <= high,
+              ROMProfileRotation.minutesRange.contains(low), ROMProfileRotation.minutesRange.contains(high) else { return nil }
+        return low...high
     }
 }
 
@@ -41,12 +69,26 @@ enum AutomaticLaunch {
         let object: [String: Any] = [
             "phase": phase, "pid": ProcessInfo.processInfo.processIdentifier,
             "version": AppResources.version,
-            "serial": request.serial, "users": request.users, "mode": request.minutes == nil ? "restWindows" : "turns",
-            "minutes": request.minutes ?? 0,
+            "serial": request.serial, "users": request.users, "mode": request.turns == nil ? "restWindows" : "turns",
+            "minutes": request.minutes ?? 0, "maxMinutes": request.maxMinutes ?? request.minutes ?? 0,
+            "turnLabel": request.turns?.label ?? "",
+            "turnEndsAt": device.flatMap { manager.profileRotation[$0.id]?.switchAt }.map { ISO8601DateFormatter().string(from: $0) } ?? "",
+            "maxComments": ThreadsLoop.Policy.rotation.maxComments ?? 0,
+            "maxBrowseSeconds": ThreadsLoop.Policy.rotation.maxBrowseSeconds ?? 0,
+            "windowSeconds": ThreadsLoop.Policy.rotation.activeSeconds,
             "activeUser": device.flatMap { manager.romProfiles[$0.id]?.activeUser } ?? -1,
             "running": device.map { manager.runningThreads.contains($0.id) } ?? false,
             "progress": device.flatMap { manager.activities[$0.id]?.progress.message } ?? "",
-            "profiles": device.flatMap { manager.profileSchedules[$0.id] }.map { $0.map(\.json) } ?? [],
+            "profiles": device.flatMap { device in
+                manager.profileSchedules[device.id].map { entries in
+                    entries.map { entry -> [String: Any] in
+                        var object = entry.json
+                        let account = manager.romAccountSummary(serial: device.serial, profileID: entry.id)
+                        if !account.isEmpty { object["account"] = account }
+                        return object
+                    }
+                }
+            } ?? [],
             "updatedAt": ISO8601DateFormatter().string(from: Date())
         ]
         do {
@@ -69,10 +111,10 @@ enum AutomaticLaunch {
                        manager.romErrors[device.id] == nil, !manager.romNeedsReconcile.contains(device.id) {
                         let targets = list.profiles.filter { request.users.contains($0.userID) }
                         guard targets.count == request.users.count else { throw AutomaticLaunchRequest.Invalid() }
-                        _ = try ROMProfileRotation.ordered(targets, startingAt: list.active?.id)
+                        _ = try ROMProfileRotation.ordered(targets, startingAt: list.active?.id, minimum: request.turns == nil ? 2 : 1)
                         manager.runRotatingThreads(device, profileIDs: Set(targets.map(\.id)),
-                                                  mode: request.minutes == nil ? .restWindows : .turns, resetHealth: false,
-                                                  visitSeconds: TimeInterval((request.minutes ?? 15) * 60))
+                                                  mode: request.turns == nil ? .restWindows : .turns, resetHealth: false,
+                                                  turns: request.turns ?? .byProfiles)
                         started = manager.runningThreads.contains(device.id)
                         break
                     }
@@ -80,18 +122,32 @@ enum AutomaticLaunch {
                 status("preparing", request: request, manager: manager)
                 try await Task.sleep(for: .seconds(2))
             }
-            guard started else { status("failed", request: request, manager: manager); return }
+            guard started else {
+                RunLog.error("[launch] chưa bắt đầu được sau khi chờ điện thoại và ROM Profiles")
+                status("failed", request: request, manager: manager); return
+            }
+            let turns = request.turns.map { "luân phiên, mỗi lượt \($0.label)" }
+            RunLog.info("[launch] bắt đầu chạy \(turns ?? "theo ca nghỉ") · users \(request.users) · mỗi profile tối đa \(ThreadsLoop.Policy.rotation.maxComments ?? 0) bình luận và \(ThreadsLoop.Policy.duration(ThreadsLoop.Policy.rotation.maxBrowseSeconds ?? 0)) lướt trong \(ThreadsLoop.Policy.rotation.windowLabel), chạm thì nghỉ \(ThreadsLoop.Policy.rotation.restLabel)")
             // Remain observable and keep device polling alive even while the Mac's screen is locked.
+            var beats = 0
             while let device = manager.devices.first(where: { $0.serial == request.serial }), manager.runningThreads.contains(device.id) {
                 status("running", request: request, manager: manager)
+                // A heartbeat every 5 minutes: descriptor count (a leak shows long before the limit) and the card.
+                if beats % 60 == 0 {
+                    RunLog.info("[heartbeat] fds \(RunLog.openFiles.map(String.init) ?? "?") · user \(manager.romProfiles[device.id]?.activeUser ?? -1) · "
+                                + (manager.activities[device.id]?.progress.message ?? ""))
+                }
+                beats += 1
                 try await Task.sleep(for: .seconds(5))
                 await manager.refresh()
             }
             // The runner ended by itself: an error it reported (all profiles off, two profiles failing,
             // a device failure) is a failed run, so a service manager sees a non-zero exit.
             let failed = manager.activities[request.serial]?.hasIssue == true && !Task.isCancelled
+            RunLog.error("[launch] luồng chạy kết thúc (\(failed ? "lỗi" : "dừng")): " + (manager.activities[request.serial]?.progress.message ?? ""))
             status(failed ? "failed" : "stopped", request: request, manager: manager)
         } catch {
+            RunLog.error("[launch] dừng: \(Task.isCancelled ? "đã hủy" : error.localizedDescription)")
             status(Task.isCancelled ? "stopped" : "failed", request: request, manager: manager)
         }
     }

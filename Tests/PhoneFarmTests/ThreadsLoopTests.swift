@@ -192,6 +192,166 @@ final class ThreadsLoopTests: XCTestCase {
     }
 
     @MainActor
+    func testWaitsInsideTheWindowAreSpentBrowsingAndNeverRunIntoTheNextComment() async throws {
+        var clock = Date(timeIntervalSince1970: 0)
+        var rounds: [Date] = []
+        var passes: [(start: Date, seconds: Int)] = []
+        var closes: [Date] = []
+        do {
+            try await ThreadsLoop.run(round: { _, cycle, _, _, _ in
+                if cycle == 2 { throw Stop.done }
+                rounds.append(clock)
+                clock.addTimeInterval(30)
+                return .init(submitted: true, readyForNext: true, message: "ok")
+            }, closeThreads: { closes.append(clock) }, browse: { seconds in
+                passes.append((clock, seconds))
+                clock.addTimeInterval(TimeInterval(seconds))
+            }, event: { _ in }, plan: { ThreadsLoop.makePlan { $0.lowerBound } }, cooldown: { 180 },
+               now: { clock }, sleep: { clock.addTimeInterval(TimeInterval($0)) })
+            XCTFail("Expected test stop")
+        } catch Stop.done { }
+        let window = TimeInterval(ThreadsLoop.activeSeconds)
+        XCTAssertEqual(rounds.count, 10)
+        // Threads is no longer closed after each comment, only when the window ends.
+        XCTAssertEqual(closes, [Date(timeIntervalSince1970: window)])
+        for pass in passes {
+            let end = pass.start.addingTimeInterval(TimeInterval(pass.seconds))
+            XCTAssertLessThanOrEqual(pass.seconds, ThreadsLoop.browsePassSeconds.upperBound)
+            XCTAssertGreaterThanOrEqual(pass.seconds, ThreadsLoop.browseMinimumSeconds - ThreadsLoop.browseMarginSeconds)
+            // No browsing during the four-hour rest, and never into the next comment.
+            XCTAssertLessThanOrEqual(end.timeIntervalSince1970, window - TimeInterval(ThreadsLoop.browseMarginSeconds))
+            if let next = rounds.first(where: { $0 > pass.start }) {
+                XCTAssertLessThanOrEqual(end, next.addingTimeInterval(-TimeInterval(ThreadsLoop.browseMarginSeconds)))
+            }
+        }
+        // Each wait leaves less than a minute unbrowsed.
+        let browsed = passes.reduce(0) { $0 + $1.seconds }
+        let busy = rounds.count * 30
+        XCTAssertGreaterThanOrEqual(browsed, Int(window) - busy - (rounds.count + 1) * ThreadsLoop.browseMinimumSeconds)
+    }
+
+    @MainActor
+    func testFailedBrowsingWaitsAMinuteAndKeepsTheSchedule() async throws {
+        var clock = Date(timeIntervalSince1970: 0)
+        var rounds: [Date] = []
+        var attempts: [Date] = []
+        var failures: [String] = []
+        do {
+            try await ThreadsLoop.run(round: { _, _, _, _, _ in
+                rounds.append(clock)
+                if rounds.count == 2 { throw Stop.done }
+                clock.addTimeInterval(30)
+                return .init(submitted: true, readyForNext: true, message: "ok")
+            }, closeThreads: {}, browse: { _ in
+                attempts.append(clock)
+                // First a pass that returns at once, then one that fails.
+                if attempts.count > 1 { throw ThreadsAutomation.BrowseError(errorDescription: "không thấy feed") }
+            }, event: { event in
+                if case let .browseFailed(reason, retryAt) = event {
+                    failures.append(reason)
+                    XCTAssertEqual(retryAt.timeIntervalSince(clock), TimeInterval(ThreadsLoop.browseRetrySeconds))
+                }
+            }, plan: { [.init(kind: .promotion, offset: 0, promotionNumber: 1), .init(kind: .ordinary, offset: 0, promotionNumber: 1)] },
+               cooldown: { 180 }, now: { clock }, sleep: { clock.addTimeInterval(TimeInterval($0)) })
+        } catch Stop.done { }
+        XCTAssertEqual(rounds.count, 2)
+        XCTAssertEqual(rounds[1].timeIntervalSince(rounds[0]), 30 + 180)
+        XCTAssertEqual(attempts.map { Int($0.timeIntervalSince(rounds[0])) }, [30, 90, 150])
+        XCTAssertEqual(failures, [ThreadsLoop.BrowseReturnedEarly().localizedDescription, "không thấy feed", "không thấy feed"])
+    }
+
+    @MainActor
+    func testStopErrorWhileBrowsingEndsTheLoop() async throws {
+        var clock = Date(timeIntervalSince1970: 0)
+        var rounds = 0
+        do {
+            try await ThreadsLoop.run(round: { _, _, _, _, _ in
+                rounds += 1
+                clock.addTimeInterval(30)
+                return .init(submitted: true, readyForNext: true, message: "ok")
+            }, closeThreads: {}, browse: { _ in throw Stop.done }, event: { _ in },
+               plan: { ThreadsLoop.makePlan { $0.lowerBound } }, cooldown: { 180 },
+               now: { clock }, sleep: { clock.addTimeInterval(TimeInterval($0)) })
+            XCTFail("Expected the stop error")
+        } catch Stop.done { }
+        XCTAssertEqual(rounds, 1)
+    }
+
+    @MainActor
+    func testBrowsingEndsBeforeAProfileSliceEnds() async throws {
+        var clock = Date(timeIntervalSince1970: 0)
+        var passes: [Int] = []
+        do {
+            try await ThreadsRunContext.$deadline.withValue(Date(timeIntervalSince1970: 200)) {
+                try await ThreadsLoop.run(round: { _, _, _, _, _ in
+                    clock.addTimeInterval(30)
+                    return .init(submitted: true, readyForNext: true, message: "ok")
+                }, closeThreads: {}, browse: { seconds in
+                    passes.append(seconds)
+                    clock.addTimeInterval(TimeInterval(seconds))
+                }, event: { _ in }, plan: { ThreadsLoop.makePlan { $0.lowerBound } }, cooldown: { 180 },
+                   browsePass: { 300 }, now: { clock }, sleep: { clock.addTimeInterval(TimeInterval($0)) })
+            }
+            XCTFail("Expected the slice to end")
+        } catch is ThreadsLoop.SliceEnded { }
+        // The minute after Post (30–90 s) is browsed, then the rest of the wait up to the slice end.
+        XCTAssertEqual(passes, [60 - ThreadsLoop.browseMarginSeconds, 200 - 90 - ThreadsLoop.browseMarginSeconds])
+    }
+
+    @MainActor
+    func testAConfirmedPostGoesStraightOnButAnUnconfirmedOneKeepsThreadsOpenAMinute() async throws {
+        for confirmed in [true, false] {
+            var clock = Date(timeIntervalSince1970: 0)
+            var keptOpen: [TimeInterval] = []
+            var firstPass: Date?
+            do {
+                try await ThreadsLoop.run(round: { _, _, _, _, _ in
+                    if firstPass != nil { throw Stop.done }
+                    clock.addTimeInterval(30)
+                    return .init(submitted: true, readyForNext: true, message: "ok", postConfirmed: confirmed)
+                }, closeThreads: { XCTFail("Threads is not closed between comments while browsing") }, browse: { seconds in
+                    if firstPass == nil { firstPass = clock }
+                    clock.addTimeInterval(TimeInterval(seconds))
+                }, event: { event in
+                    if case let .keepingOpen(_, _, until) = event { keptOpen.append(until.timeIntervalSince(clock)) }
+                }, plan: { [.init(kind: .promotion, offset: 0, promotionNumber: 1), .init(kind: .ordinary, offset: 0, promotionNumber: 1)] },
+                   cooldown: { 180 }, now: { clock }, sleep: { clock.addTimeInterval(TimeInterval($0)) })
+                XCTFail("Expected test stop")
+            } catch Stop.done { }
+            XCTAssertEqual(keptOpen, confirmed ? [] : [60], "Posted confirmed: \(confirmed)")
+            XCTAssertEqual(firstPass, Date(timeIntervalSince1970: 30), "Browsing starts right after the round either way")
+        }
+    }
+
+    @MainActor
+    func testALateWindowDropsOrdinaryRepliesBeforeItsPromotions() async throws {
+        for roundSeconds in [30, 1500] {
+            var clock = Date(timeIntervalSince1970: 0)
+            var sent: [ThreadsCommentKind] = []
+            var dropped = 0
+            do {
+                try await ThreadsLoop.run(round: { _, cycle, _, kind, _ in
+                    if cycle == 2 { throw Stop.done }
+                    sent.append(kind)
+                    clock.addTimeInterval(TimeInterval(roundSeconds))
+                    return .init(submitted: true, readyForNext: true, message: "ok")
+                }, closeThreads: {}, event: { event in
+                    if case .ordinaryDropped = event { dropped += 1 }
+                }, plan: { ThreadsLoop.makePlan { $0.lowerBound } }, cooldown: { 180 },
+                   now: { clock }, sleep: { clock.addTimeInterval(TimeInterval($0)) })
+                XCTFail("Expected test stop")
+            } catch Stop.done { }
+            XCTAssertEqual(sent.filter { $0 == .promotion }.count, 5, "Every promotion is sent (rounds of \(roundSeconds) s)")
+            if roundSeconds == 30 {
+                XCTAssertEqual(dropped, 0, "On schedule nothing is dropped")
+                XCTAssertEqual(sent.filter { $0 == .ordinary }.count, 5)
+            } else {
+                XCTAssertGreaterThan(dropped, 0, "Running 25 minutes per comment, ordinary replies make room")
+            }
+        }
+    }
+
+    @MainActor
     func testCancellationInterruptsScheduledWait() async throws {
         let task = Task {
             try await ThreadsLoop.run(round: { _, _, _, _, _ in

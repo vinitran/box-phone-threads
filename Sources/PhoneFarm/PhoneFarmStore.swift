@@ -127,6 +127,10 @@ final class PhoneFarmStore {
                         try execute("ALTER TABLE \(table) ADD COLUMN profile_id TEXT NOT NULL DEFAULT ''")
                     }
                 }
+                // The link of a posted comment, copied from Threads after "Posted" (NULL when it could not be read).
+                if try !rows("PRAGMA table_info(comments)").contains(where: { $0[1] == "url" }) {
+                    try execute("ALTER TABLE comments ADD COLUMN url TEXT")
+                }
                 try execute("CREATE TABLE IF NOT EXISTS profile_reply_attempts (serial TEXT NOT NULL REFERENCES devices(serial), profile_id TEXT NOT NULL, post_id TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(serial, profile_id, post_id))")
 
                 if version != "4" {
@@ -198,6 +202,11 @@ final class PhoneFarmStore {
     func saveSetting(_ key: String, value: String) throws {
         try execute("INSERT INTO app_settings(key, value, updated_at) VALUES(?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                     [key, value, now])
+    }
+
+    /// Keeps the link of this phone's latest recorded comment.
+    func setLatestCommentURL(serial: String, url: String) throws {
+        try execute("UPDATE comments SET url = ? WHERE id = (SELECT MAX(id) FROM comments WHERE serial = ?)", [url, serial])
     }
 
     func recordComment(serial: String) throws {

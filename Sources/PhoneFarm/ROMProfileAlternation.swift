@@ -1,13 +1,19 @@
 import Foundation
 
-/// Two or more profiles share one phone. Every profile keeps its own Threads schedule (five promotions,
-/// each followed by one or two ordinary replies, in a three-hour window, then four hours of rest).
+/// Two or more profiles share one phone. Every profile keeps its own Threads schedule under `policy`
+/// (the app runs rotations with `.rotation`: at most 10 comments and 35 minutes of browsing in a window of
+/// at most two hours, then two hours of rest from the moment a cap is reached).
 ///
-/// - Rest windows (`turnSeconds == nil`): a profile keeps the phone for its whole window; the phone goes
+/// - Rest windows (`turns == nil`): a profile keeps the phone for its whole window; the phone goes
 ///   to the profile that has waited longest.
-/// - Turns (`turnSeconds` set): a profile keeps the phone for about that long, for one comment (two if
-///   the next is due in time), then the phone goes to the profile whose next comment is due first. A turn
-///   ends only between comments, never while typing or sending.
+/// - Turns (`turns` set): a profile keeps the phone for one turn, its length drawn for every visit
+///   (`ROMProfileRotation.TurnLength`: by default longer when fewer profiles may run, and never short next
+///   to the measured switch time). In its turn it browses and comments by turns: under the rotation policy the
+///   window's browsing is shared out evenly between the comments still to send (`ThreadsLoop.browseShare`); a
+///   turn ends only between comments, never while typing or sending.
+///   The next turn goes to a profile whose rest is over (a fresh window) first, then one with a comment
+///   due; between those, the one that waited longest. A profile with too little of its window left to be
+///   worth a switch ends that window instead.
 @MainActor
 enum ROMProfileAlternation {
     struct SelectionError: LocalizedError {
@@ -42,7 +48,12 @@ enum ROMProfileAlternation {
         classify: @escaping @MainActor (Error) -> ROMProfileSchedule.FailureScope = { _ in .device },
         schedule: @escaping @MainActor ([ROMProfileSchedule.Entry]) -> Void = { _ in },
         notice: @escaping @MainActor (ROMProfile, String) -> Void = { _, _ in },
-        turnSeconds: TimeInterval? = nil,
+        /// Not a problem, only worth logging: a cap reached between turns, a window ended as too short to switch for.
+        info: @escaping @MainActor (ROMProfile, String) -> Void = { _, _ in },
+        turns: ROMProfileRotation.TurnLength? = nil,
+        policy: ThreadsLoop.Policy = .single,
+        /// Fills a wait with the profile the phone is on: scroll its feed until the date, then return.
+        browse: (@MainActor (ROMProfile, Date) async throws -> Void)? = nil,
         now: @escaping @MainActor () -> Date = { Date() },
         uptime: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         sleepUntil: @escaping @MainActor (Date) async throws -> Void = { until in
@@ -52,30 +63,34 @@ enum ROMProfileAlternation {
             try Task.checkCancellation()
         }
     ) async throws {
-        guard profiles.count >= 2 else { throw SelectionError() }
-        let targets = try ROMProfileRotation.ordered(profiles, startingAt: id)
+        // Turns also run one profile alone (same caps and rests, no switching); rest windows need two.
+        let minimum = turns == nil ? 2 : 1
+        guard profiles.count >= minimum else { throw SelectionError() }
+        let targets = try ROMProfileRotation.ordered(profiles, startingAt: id, minimum: minimum)
         var records: [String: ROMProfileSchedule.Record] = [:]
         var states: [String: ThreadsLoop.State] = [:]
         var activeID: String?
         var preparingID: String?
-        let mode: ROMProfileRotation.Mode = turnSeconds == nil ? .restWindows : .turns
+        let mode: ROMProfileRotation.Mode = turns == nil ? .restWindows : .turns
 
-        /// When this profile's next comment is due (turn mode). A new window starts on arrival.
+        /// When this profile's next comment is due (turn mode). A new window starts on arrival. Under an even
+        /// spread its share of browsing is done on the phone, so it is due once its cooldown has passed.
         func nextDue(_ state: ThreadsLoop.State) -> Date {
             if let rest = state.restUntil { return rest }
             guard let start = state.start, state.nextSlot < state.slots.count else { return .distantPast }
-            return max(start.addingTimeInterval(TimeInterval(state.slots[state.nextSlot].offset)), state.earliestNext)
+            let planned = max(start.addingTimeInterval(TimeInterval(state.slots[state.nextSlot].offset)), state.earliestNext)
+            return policy.spreadsBrowsing ? max(state.earliestNext, min(planned, now())) : planned
         }
         /// Turn mode: a window with nothing left to send before its deadline rests from that deadline now,
         /// instead of costing a profile switch just to find that out.
         func closeFinishedWindows() {
-            guard turnSeconds != nil else { return }
+            guard turns != nil else { return }
             for state in states.values where state.restUntil == nil && state.graceEnd == nil {
                 guard let start = state.start else { continue }
-                let deadline = start.addingTimeInterval(TimeInterval(ThreadsLoop.activeSeconds))
+                let deadline = start.addingTimeInterval(TimeInterval(policy.activeSeconds))
                 let next = state.nextSlot < state.slots.count ? nextDue(state) : deadline
                 if next >= deadline || now() >= deadline {
-                    state.restUntil = deadline.addingTimeInterval(TimeInterval(ThreadsLoop.cycleRestSeconds))
+                    state.restUntil = deadline.addingTimeInterval(TimeInterval(policy.restSeconds))
                 }
             }
         }
@@ -97,10 +112,12 @@ enum ROMProfileAlternation {
                 else if activeID == profile.id { phase = .active }
                 else if let retry = health.retryAt, retry > now() { phase = .retrying(at: retry) }
                 else if let rest = state.restUntil, rest > now() { phase = .resting(until: rest) }
-                else if turnSeconds != nil, nextDue(state) > now() { phase = .waiting(until: nextDue(state)) }
+                else if turns != nil, nextDue(state) > now() { phase = .waiting(until: nextDue(state)) }
                 else { phase = .ready }
+                let windowEnds = state.restUntil == nil ? state.start.map { $0.addingTimeInterval(TimeInterval(policy.activeSeconds)) } : nil
                 return .init(id: profile.id, name: profile.name, userID: profile.userID, phase: phase, cycle: state.cycle,
-                             counts: state.counts, commentsToday: record.day == today ? record.commentsToday : 0, health: health)
+                             counts: state.counts, commentsToday: record.day == today ? record.commentsToday : 0, health: health,
+                             browsedSeconds: state.browsedSeconds, windowEnds: windowEnds)
             })
         }
         func save(_ profile: ROMProfile) {
@@ -127,20 +144,54 @@ enum ROMProfileAlternation {
         var lastFailure: (id: String, reason: String)?
         func ready(_ profile: ROMProfile) -> Date {
             let health = records[profile.id]!.health, state = states[profile.id]!
-            let due = turnSeconds == nil ? state.restUntil ?? .distantPast : nextDue(state)
+            let due = turns == nil ? state.restUntil ?? .distantPast : nextDue(state)
             return max(due, health.retryAt ?? .distantPast)
         }
         /// A window cut off by a restart: it resumes first, before its deadline passes unused. Turns pick
         /// by the next due comment instead, which already serves an overdue window first.
         func hasOpenWindow(_ profile: ROMProfile) -> Bool {
-            guard turnSeconds == nil else { return false }
+            guard turns == nil else { return false }
             let state = states[profile.id]!
             guard let start = state.start, state.restUntil == nil else { return false }
-            return start.addingTimeInterval(TimeInterval(ThreadsLoop.activeSeconds)) > now()
+            return start.addingTimeInterval(TimeInterval(policy.activeSeconds)) > now()
+        }
+        /// Browsing this window may still use (nil: no cap).
+        func browseLeft(_ state: ThreadsLoop.State) -> TimeInterval? {
+            policy.maxBrowseSeconds.map { TimeInterval($0 - state.browsedSeconds) }
+        }
+        /// Turn mode's queue: a profile whose rest is over (a fresh window) first, then one with a comment
+        /// due; between equals, the one that has gone longest without the phone.
+        func turnOrder(_ profile: ROMProfile) -> (Int, Date, Date) {
+            let state = states[profile.id]!
+            let fresh = state.start == nil || state.restUntil != nil
+            return (fresh ? 0 : 1, records[profile.id]!.lastVisit ?? .distantPast, ready(profile))
+        }
+        /// How long this profile could still use the phone if it got it at `date`: until its window's deadline
+        /// (`byDeadline`) or its browsing cap, whichever comes first. A profile whose rest is over starts a full window.
+        func usableSeconds(_ profile: ROMProfile, at date: Date) -> (seconds: TimeInterval, byDeadline: Bool) {
+            let state = states[profile.id]!
+            guard let start = state.start, state.restUntil == nil else { return (.infinity, false) }
+            let left = start.addingTimeInterval(TimeInterval(policy.activeSeconds)).timeIntervalSince(date)
+            let browsing = browseLeft(state) ?? .infinity
+            return (min(left, browsing), left <= browsing)
+        }
+        func visited(_ profile: ROMProfile) {
+            records[profile.id]!.lastVisit = now()
+            save(profile)
         }
         func close(_ profile: ROMProfile) async throws {
             let closed = await Task.detached { @MainActor in await stopSession(profile) }.value
             guard closed else { throw ROMProfileRotation.RotationError.couldNotStop }
+        }
+        /// The profile the phone is on, if it may browse while waiting: still inside its window (never during
+        /// its rest), not locked, and with browsing time left under the policy.
+        func browsable() -> ROMProfile? {
+            guard browse != nil, let current = targets.first(where: { $0.id == currentID }) else { return nil }
+            let health = records[current.id]!.health, state = states[current.id]!
+            guard !health.disabled, (health.retryAt ?? .distantPast) <= now(), state.restUntil == nil,
+                  let start = state.start, now() < start.addingTimeInterval(TimeInterval(policy.activeSeconds)) else { return nil }
+            if let left = browseLeft(state), left < TimeInterval(ThreadsLoop.browseMinimumSeconds) { return nil }
+            return current
         }
         /// A failure that belongs to one profile (its proxy, its apps): close its Threads, lock it for an
         /// hour (off after three in a row) and let another profile take the phone. Two different profiles
@@ -180,18 +231,65 @@ enum ROMProfileAlternation {
             // Prefer whoever has waited longest after a window; if all are resting or locked, take the
             // earliest ready one and leave the physical phone alone until its preparation is due.
             let eligible = usable.filter { ready($0) <= now() }
-            let target = eligible.first(where: hasOpenWindow)
-                ?? eligible.filter { $0.id != lastFinished }.min(by: { ready($0) < ready($1) })
-                ?? eligible.first ?? usable.min(by: { ready($0) < ready($1) })!
+            let picked = turns == nil
+                ? eligible.first(where: hasOpenWindow) ?? eligible.filter { $0.id != lastFinished }.min(by: { ready($0) < ready($1) })
+                : eligible.min(by: { turnOrder($0) < turnOrder($1) })
+            let target = picked ?? eligible.first ?? usable.min(by: { ready($0) < ready($1) })!
             let next = usable.filter { $0.id != target.id }.min(by: { ready($0) < ready($1) }) ?? target
             let changesUser = currentID != target.id
+            if turns != nil, changesUser {
+                // A switch costs `preparation`. A window with only a few minutes left would spend about as long
+                // switching as running: it ends now and rests, and the phone goes to another profile.
+                let arrival = max(now().addingTimeInterval(preparation), ready(target))
+                let (left, byDeadline) = usableSeconds(target, at: arrival)
+                if left < ROMProfileRotation.worthwhilePerSwitchTime * preparation {
+                    let state = states[target.id]!
+                    // Near its deadline it rests from the deadline, as if it had waited there; with its browsing
+                    // used up the cap is as good as reached, so the rest starts now.
+                    let deadline = state.start!.addingTimeInterval(TimeInterval(policy.activeSeconds))
+                    state.graceEnd = nil
+                    state.restUntil = (byDeadline ? max(deadline, now()) : now()).addingTimeInterval(TimeInterval(policy.restSeconds))
+                    info(target, "\(target.name) chỉ còn \(max(0, Int(left / 60))) phút dùng được trong khung này, không đáng đổi profile "
+                         + "(đổi mất khoảng \(Int((preparation / 60).rounded(.up))) phút): kết thúc khung, nghỉ \(policy.restLabel) đến \(ROMProfileSchedule.Entry.time(state.restUntil!))")
+                    continue
+                }
+            }
             let prepareAt = ready(target).addingTimeInterval(-(changesUser ? preparation : 0))
             if now() < prepareAt {
                 let current = targets.first { $0.id == currentID } ?? target
                 event(.init(profile: current, next: target, switchAt: nil, mode: mode,
                             wakeAt: prepareAt, preparationSeconds: preparation))
                 publish()
-                try await sleepUntil(prepareAt)
+                if let browse, let idle = browsable() {
+                    // Instead of a closed Threads, the profile on the phone scrolls its feed until it is time
+                    // to prepare the next one; Threads is closed again before any switch. This counts against
+                    // its browsing cap; once that is used up its window ends and its rest starts.
+                    let idleState = states[idle.id]!
+                    let left = browseLeft(idleState)
+                    let until = left.map { min(prepareAt, now().addingTimeInterval($0)) } ?? prepareAt
+                    let began = now()
+                    func countBrowsing() {
+                        idleState.browsedSeconds += max(0, Int(now().timeIntervalSince(began).rounded()))
+                        if let left = browseLeft(idleState), left < TimeInterval(ThreadsLoop.browseMinimumSeconds), idleState.restUntil == nil {
+                            idleState.restUntil = now().addingTimeInterval(TimeInterval(policy.restSeconds))
+                            info(idle, "\(idle.name) đã lướt đủ \(ThreadsLoop.Policy.duration(policy.maxBrowseSeconds ?? 0)) trong khung này, nghỉ \(policy.restLabel) đến \(ROMProfileSchedule.Entry.time(idleState.restUntil!))")
+                        }
+                    }
+                    do {
+                        try await browse(idle, until)
+                        countBrowsing()
+                        visited(idle)
+                        try await close(idle)
+                    } catch {
+                        countBrowsing()
+                        visited(idle)
+                        try? await close(idle)
+                        if error is CancellationError || Task.isCancelled || classify(error) != .profile { throw error }
+                        try await lock(idle, error)
+                    }
+                } else {
+                    try await sleepUntil(prepareAt)
+                }
                 continue // Recalculate after sleep/wake or a clock correction.
             }
             event(.init(profile: target, next: next, switchAt: nil, mode: mode,
@@ -230,22 +328,31 @@ enum ROMProfileAlternation {
                 try Task.checkCancellation()
             }
             let state = states[target.id]!
+            let visit = turns.map { turns in
+                // Profiles that may run now (not resting, locked or off), this one included.
+                let runnable = usable.filter { profile in
+                    (records[profile.id]!.health.retryAt ?? .distantPast) <= now()
+                        && (states[profile.id]!.restUntil.map { $0 <= now() } ?? true)
+                }.count
+                return ROMProfileRotation.visitSeconds(turns, runnable: max(1, runnable), switchSeconds: preparation)
+            }
             event(.init(profile: target, next: next,
-                        switchAt: now().addingTimeInterval(turnSeconds ?? TimeInterval(ThreadsLoop.activeSeconds)),
+                        switchAt: now().addingTimeInterval(visit ?? TimeInterval(policy.activeSeconds)),
                         mode: mode, preparationSeconds: preparation))
             activeID = target.id
             publish()
             defer { activeID = nil }
             do {
-                if let turnSeconds {
-                    try await ThreadsRunContext.$turnEnd.withValue(now().addingTimeInterval(turnSeconds)) {
+                if let visit {
+                    try await ThreadsRunContext.$turnEnd.withValue(now().addingTimeInterval(visit)) {
                         try await runWindow(target, state)
                     }
                 } else {
                     try await runWindow(target, state)
                 }
                 throw ROMProfileRotation.RotationError.workerStopped
-            } catch is ThreadsLoop.TurnEnded where turnSeconds != nil {
+            } catch is ThreadsLoop.TurnEnded where turns != nil {
+                visited(target)
                 try await close(target)
                 lastFinished = target.id
             } catch let rest as ThreadsLoop.CycleRest {
@@ -253,6 +360,7 @@ enum ROMProfileAlternation {
                     try await close(target)
                     throw ROMProfileRotation.RotationError.workerStopped
                 }
+                visited(target)
                 try await close(target)
                 lastFinished = target.id
             } catch {

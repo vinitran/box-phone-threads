@@ -12,6 +12,65 @@ enum PhoneFarmEntryPoint {
         if arguments.first == "--encrypt-threads-key" {
             exit(ThreadsKey.encryptFromTerminal(output: arguments.dropFirst().first))
         }
+        #if !canImport(SwiftUI)
+        if arguments.first == "--read-username" {
+            guard arguments.count == 2 else {
+                FileHandle.standardError.write(Data("Dùng: PhoneFarm --read-username SERIAL\n".utf8))
+                exit(2)
+            }
+            HeadlessRunner.readUsername(serial: arguments[1])
+        }
+        if arguments.first == "--reply-url" {
+            guard arguments.count >= 4 else {
+                FileHandle.standardError.write(Data("Dùng: PhoneFarm --reply-url SERIAL LINK NỘI_DUNG…\n".utf8))
+                exit(2)
+            }
+            HeadlessRunner.replyToLink(serial: arguments[1], link: arguments[2], text: arguments[3...].joined(separator: " "))
+        }
+        if arguments.first == "--update-profile" {
+            guard arguments.count == 2 else {
+                FileHandle.standardError.write(Data("Dùng: echo \"<mật khẩu mở app>\" | PhoneFarm --update-profile SERIAL\n".utf8))
+                exit(2)
+            }
+            do { try ThreadsKey.unlockFromStandardInput() } catch {
+                HeadlessRunner.printJSON(["ok": false, "error": "Sai mật khẩu mở app (không mở được khoá AI)."])
+                exit(1)
+            }
+            HeadlessRunner.updateProfile(serial: arguments[1])
+        }
+        if arguments.first == "--rom-profiles", arguments.count == 2 {
+            HeadlessRunner.listROMProfiles(serial: arguments[1])
+        }
+        if arguments.first == "--rom-switch" {
+            guard arguments.count == 3, let user = Int(arguments[2]), user >= 0 else {
+                FileHandle.standardError.write(Data("Dùng: PhoneFarm --rom-switch SERIAL USER\n".utf8))
+                exit(2)
+            }
+            HeadlessRunner.changeROMProfile(serial: arguments[1], change: .switchTo(user: user))
+        }
+        if arguments.first == "--rom-create" {
+            guard (2...4).contains(arguments.count) else {
+                FileHandle.standardError.write(Data("Dùng: echo \"host:port:user:pass\" | PhoneFarm --rom-create SERIAL [TÊN] [NHÃN]\n".utf8))
+                exit(2)
+            }
+            HeadlessRunner.changeROMProfile(serial: arguments[1], change: .create(name: arguments.count > 2 ? arguments[2] : nil,
+                                                                                 label: arguments.count > 3 ? arguments[3] : nil))
+        }
+        if arguments.first == "--rom-set-proxy" {
+            guard arguments.count == 3, let user = Int(arguments[2]), user >= 0 else {
+                FileHandle.standardError.write(Data("Dùng: echo \"host:port:user:pass\" | PhoneFarm --rom-set-proxy SERIAL USER\n".utf8))
+                exit(2)
+            }
+            HeadlessRunner.changeROMProfile(serial: arguments[1], change: .setProxy(user: user))
+        }
+        if arguments.first == "--rom-delete" {
+            guard arguments.count == 4, let user = Int(arguments[2]), user > 0, !arguments[3].isEmpty else {
+                FileHandle.standardError.write(Data("Dùng: PhoneFarm --rom-delete SERIAL USER PROFILE_ID\n".utf8))
+                exit(2)
+            }
+            HeadlessRunner.changeROMProfile(serial: arguments[1], change: .delete(user: user, profileID: arguments[3]))
+        }
+        #endif
         do {
             if let request = try AutomaticLaunchRequest.parse(arguments) {
                 try ThreadsKey.unlockFromStandardInput()

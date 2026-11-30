@@ -16,6 +16,8 @@ enum TypingError: LocalizedError {
     case newlineUnavailable
     case commandFailed(String)
     case textChanged
+    case mentionNotFound
+    case mentionRefused
 
     var errorDescription: String? {
         switch self {
@@ -27,6 +29,8 @@ enum TypingError: LocalizedError {
         case .keyboardChanged: return "Bàn phím hoặc cửa sổ Android đã thay đổi. Hãy mở lại ô nhập và thử lại."
         case .calibration: return "Vị trí các phím chưa hợp lệ. Hãy chụp lại và bấm vào giữa từng phím theo hướng dẫn."
         case .screenshot: return "Không đọc được ảnh bàn phím Android."
+        case .mentionRefused: return "Threads không cho tag tài khoản này (\u{201C}Can't @mention\u{201D}); đã xoá chữ trong ô trả lời và chưa đăng."
+        case .mentionNotFound: return "Không thấy đúng tài khoản được tag trong gợi ý của Threads; đã xoá phần tag vừa gõ và chưa đăng."
         case .newlineUnavailable: return "Ô hiện tại không có phím xuống dòng. Hãy chọn một ô nhập nhiều dòng."
         case .commandFailed(let details): return "ADB không thực hiện được thao tác trên điện thoại (\(details))."
         case .textChanged: return "Gboard đã đổi nội dung vừa gõ. Hãy kiểm tra từ đang nhập trên điện thoại."
@@ -35,6 +39,40 @@ enum TypingError: LocalizedError {
 }
 
 enum Telex {
+    /// The handle of a tag word such as "@meta.ai" (a trailing period is the sentence's, not the handle's).
+    static func mentionHandle(_ word: String) -> String? {
+        guard word.hasPrefix("@") else { return nil }
+        var handle = String(word.dropFirst())
+        while handle.hasSuffix(".") { handle.removeLast() }
+        guard handle.range(of: #"^[A-Za-z0-9._]{1,30}$"#, options: .regularExpression) != nil else { return nil }
+        return handle
+    }
+
+    /// The start of a handle that Gboard's Telex types unchanged: it stops before "w"/"z", a doubled
+    /// a/e/o or d ("aa" → "â", "dd" → "đ") and a tone key (s f r x j) after a vowel of the same run of
+    /// letters. The rest of the handle is picked from the app's suggestions instead of typed.
+    static func mentionPrefix(_ handle: String) -> String {
+        var prefix = ""
+        var vowelInRun = false
+        var previous: Character?
+        for character in handle {
+            let lower = Character(character.lowercased())
+            if !lower.isLetter {
+                prefix.append(character)
+                vowelInRun = false
+                previous = lower
+                continue
+            }
+            if "wz".contains(lower) { break }
+            if "aeod".contains(lower), previous == lower { break }
+            if "sfrxj".contains(lower), vowelInRun { break }
+            if "aeiouy".contains(lower) { vowelInRun = true }
+            prefix.append(character)
+            previous = lower
+        }
+        return prefix
+    }
+
     private static let tones: [Unicode.Scalar: Character] = [
         "\u{0301}": "s", "\u{0300}": "f", "\u{0309}": "r", "\u{0303}": "x", "\u{0323}": "j"
     ]
@@ -49,6 +87,18 @@ enum Telex {
                 keys.append(contentsOf: word)
                 if let tone { keys.append(tone) }
                 keys.append(letter == "\r\n" ? "\n" : letter)
+                word.removeAll(keepingCapacity: true)
+                tone = nil
+                previousWasUWithHorn = false
+                continue
+            }
+
+            // Digits are typed as they are (the typer takes them from Gboard's symbols page). They end the
+            // Telex word before them, so "A1" is "A" then "1".
+            if letter.isASCII, letter.isNumber {
+                keys.append(contentsOf: word)
+                if let tone { keys.append(tone) }
+                keys.append(letter)
                 word.removeAll(keepingCapacity: true)
                 tone = nil
                 previousWasUWithHorn = false
@@ -99,12 +149,12 @@ enum Telex {
     }
 
     /// Rewrites AI text into what `keys(for:)` accepts: question and exclamation marks become
-    /// periods, other separators become commas or spaces, numbers are spelled out in Vietnamese,
-    /// foreign letters lose their marks (ñ → n), and everything else the keyboard cannot type
-    /// (quotes, brackets, emoji, other scripts) is dropped.
+    /// periods, other separators become commas or spaces, digits stay digits ("A1", "50k", "3,5") and
+    /// "%" is written "phần trăm", foreign letters lose their marks (ñ → n), and everything else the
+    /// keyboard cannot type (quotes, brackets, emoji, other scripts) is dropped.
     static func typable(_ text: String) -> String {
         var result = ""
-        for character in spellingNumbers(in: text) {
+        for character in text.replacingOccurrences(of: "%", with: " phần trăm ") {
             switch character {
             case "?", "!", "…", "。", "？", "！": result.append(".")
             case ";", ":", "–", "—", "；", "：": result.append(",")
@@ -112,6 +162,7 @@ enum Telex {
             case " ", ",", ".": result.append(character)
             default:
                 if character.isNewline { result.append("\n") }
+                else if character.isASCII, character.isNumber { result.append(character) }
                 else if character.isLetter {
                     if (try? keys(for: String(character))) != nil { result.append(character) }
                     else if let base = String(character).decomposedStringWithCanonicalMapping.unicodeScalars.first,
@@ -130,7 +181,7 @@ enum Telex {
             (#"[ ]+([,.])"#, "$1"),          // no space before punctuation
             (#"([,.])[,. ]*\.[,. ]*"#, "."), // a run holding a period ends the sentence
             (#",[, ]*,"#, ","),              // repeated commas
-            (#"([,.])(?=[^\s,.])"#, "$1 "),  // space after punctuation
+            (#"(?<!\d)([,.])(?=[^\s,.])|([,.])(?=[^\s,.\d])"#, "$1$2 "), // space after punctuation, not inside 3,5 or 2.000
             (#"[ ]{2,}"#, " "),
             (#"(?m)^[ ,.]+|[ ,]+$"#, "")     // no line starts with punctuation or ends with a comma
         ]
@@ -140,58 +191,6 @@ enum Telex {
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// "1.500" → "một nghìn năm trăm", "3,5" → "ba phẩy năm", "20%" → "hai mươi phần trăm".
-    static func spellingNumbers(in text: String) -> String {
-        var text = text.replacingOccurrences(of: #"(?<=\d)[.,](?=\d{3}(?!\d))"#, with: "", options: .regularExpression)
-        text = text.replacingOccurrences(of: #"(?<=\d)[.,](?=\d)"#, with: " phẩy ", options: .regularExpression)
-        text = text.replacingOccurrences(of: "%", with: " phần trăm ")
-        var result = ""
-        var digits = ""
-        func flush() {
-            guard !digits.isEmpty else { return }
-            let words = digits.count <= 12 ? spelled(Int(digits)!) : digits.compactMap(\.wholeNumberValue).map { units[$0] }.joined(separator: " ")
-            result += " " + words + " "
-            digits = ""
-        }
-        for character in text {
-            if character.isASCII, character.isNumber { digits.append(character) } else { flush(); result.append(character) }
-        }
-        flush()
-        return result
-    }
-
-    private static let units = ["không", "một", "hai", "ba", "bốn", "năm", "sáu", "bảy", "tám", "chín"]
-
-    static func spelled(_ number: Int) -> String {
-        guard number > 0 else { return "không" }
-        let scales = ["", "nghìn", "triệu", "tỷ", "nghìn tỷ"]
-        var groups: [Int] = []
-        var rest = number
-        while rest > 0 { groups.append(rest % 1000); rest /= 1000 }
-        var parts: [String] = []
-        for (index, group) in groups.enumerated().reversed() where group > 0 {
-            let full = index < groups.count - 1 // a group after a higher one reads its hundreds ("không trăm")
-            parts.append(([spelledGroup(group, full: full)] + (scales[index].isEmpty ? [] : [scales[index]])).joined(separator: " "))
-        }
-        return parts.joined(separator: " ")
-    }
-
-    private static func spelledGroup(_ group: Int, full: Bool) -> String {
-        let (hundreds, tens, ones) = (group / 100, group / 10 % 10, group % 10)
-        var words: [String] = []
-        if full || hundreds > 0 { words.append(units[hundreds] + " trăm") }
-        switch tens {
-        case 0:
-            if ones > 0 { if !words.isEmpty { words.append("lẻ") }; words.append(units[ones]) }
-        case 1:
-            words.append("mười")
-            if ones > 0 { words.append(ones == 5 ? "lăm" : units[ones]) }
-        default:
-            words.append(units[tens] + " mươi")
-            if ones > 0 { words.append(ones == 1 ? "mốt" : ones == 4 ? "tư" : ones == 5 ? "lăm" : units[ones]) }
-        }
-        return words.joined(separator: " ")
-    }
 }
 
 struct KeyboardContext: Equatable {
@@ -370,6 +369,8 @@ struct TelexTyping {
         let text: String
         let keys: String
         let separator: String
+        /// A tag ("@meta.ai" → "meta.ai"): the phone types `keys` and picks this handle from the app's suggestions.
+        var mention: String? = nil
     }
 
     private struct TypingRequest: Encodable {
@@ -388,16 +389,23 @@ struct TelexTyping {
     func typeText(_ text: String, context: KeyboardContext, pauseMilliseconds: ClosedRange<Int>,
                   requireEmpty: Bool = false,
                   progress: @escaping @MainActor @Sendable (Int, Int) -> Void) async throws {
+        func segment(_ word: String, _ separator: String) throws -> Segment {
+            if let handle = Telex.mentionHandle(word) {
+                return Segment(text: word, keys: "@" + Telex.mentionPrefix(handle), separator: separator, mention: handle)
+            }
+            return Segment(text: word, keys: String(try Telex.keys(for: word)), separator: separator)
+        }
         var segments: [Segment] = []
         var word = ""
         for character in text {
-            if [" ", ",", ".", "\n", "\r\n"].contains(character) {
+            // Inside a tag a period belongs to the handle ("@meta.ai"), it does not end the word.
+            if [" ", ",", ".", "\n", "\r\n"].contains(character), !(character == "." && word.hasPrefix("@")) {
                 let separator = character == "\r\n" ? "\n" : String(character)
-                segments.append(Segment(text: word, keys: String(try Telex.keys(for: word)), separator: separator))
+                segments.append(try segment(word, separator))
                 word = ""
             } else { word.append(character) }
         }
-        if !word.isEmpty { segments.append(Segment(text: word, keys: String(try Telex.keys(for: word)), separator: "")) }
+        if !word.isEmpty { segments.append(try segment(word, "")) }
         guard try await keyboardContext() == context,
               let component = context.focus.split(whereSeparator: \.isWhitespace).first(where: { $0.contains("/") }),
               let package = component.split(separator: "/").first else { throw TypingError.keyboardChanged }
@@ -425,6 +433,8 @@ struct TelexTyping {
         case "keyboard_unavailable": throw TypingError.wrongKeyboard
         case "editor_changed", "keyboard_changed", "draft_exists": throw TypingError.keyboardChanged
         case "text_changed": throw TypingError.textChanged
+        case "mention_not_found": throw TypingError.mentionNotFound
+        case "mention_refused": throw TypingError.mentionRefused
         default: throw DiagnosticLog.adbFailure("gõ bình luận, trạng thái \(status.typingStatus)", serial: serial, result: result, timeout: timeout)
         }
     }

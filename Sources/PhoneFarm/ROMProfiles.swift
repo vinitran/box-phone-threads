@@ -55,6 +55,26 @@ struct ROMProxyConfiguration: Encodable, Sendable {
     let exclusions: [String] = []
     let transport = "device"
     let routing = "enforced"
+    /// IPv4 of the proxy, looked up here. When the profile in use has a dead proxy the phone has no DNS, so it
+    /// could not resolve a new proxy's host name and the test would fail; with the address given it connects directly.
+    let serverIp: String?
+
+    /// First IPv4 address of `host` as this computer sees it; nil when it is already an IP or cannot be resolved.
+    static func resolveIPv4(_ host: String) -> String? {
+        var hints = addrinfo(); hints.ai_family = AF_INET
+        #if os(Linux)
+        hints.ai_socktype = Int32(SOCK_STREAM.rawValue)
+        #else
+        hints.ai_socktype = SOCK_STREAM
+        #endif
+        var found: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(host, nil, &hints, &found) == 0, let first = found else { return nil }
+        defer { freeaddrinfo(found) }
+        var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard var address = first.pointee.ai_addr?.withMemoryRebound(to: sockaddr_in.self, capacity: 1, { $0.pointee.sin_addr }),
+              inet_ntop(AF_INET, &address, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else { return nil }
+        return String(cString: buffer)
+    }
 
     init(line: String) throws {
         guard let proxy = ProxyProfile(line: line) else { throw ROMError.invalidProxy }
@@ -62,13 +82,15 @@ struct ROMProxyConfiguration: Encodable, Sendable {
                       username: proxy.login?.username ?? "", password: proxy.login?.password ?? "")
     }
 
-    init(host: String, port: String, username: String, password: String) throws {
+    init(host: String, port: String, username: String, password: String,
+         resolve: (String) -> String? = ROMProxyConfiguration.resolveIPv4) throws {
         guard let proxy = ProxyProfile(host: host, port: port, username: username, password: password),
               username.utf16.count <= 256, password.utf16.count <= 1024 else {
             throw ROMError.invalidProxy
         }
         self.host = proxy.endpoint.host; self.port = proxy.endpoint.port
         self.username = username; self.password = password
+        self.serverIp = resolve(proxy.endpoint.host)
     }
 }
 

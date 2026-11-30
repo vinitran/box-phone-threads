@@ -19,11 +19,14 @@ final class TelexTypableTests: XCTestCase {
         }
     }
 
+    /// Digits are kept as written (the typer takes them from Gboard's symbols page).
     func testNumbersForeignLettersAndOtherScriptsBecomeTypable() {
         let cases: [(String, String)] = [
-            ("Giá 200k thôi", "Giá hai trăm k thôi"),
-            ("Giảm 15% cho 1.005 bạn", "Giảm mười lăm phần trăm cho một nghìn không trăm lẻ năm bạn"),
-            ("Điểm 3,5 và 21 người, 2.000.000 đồng", "Điểm ba phẩy năm và hai mươi mốt người, hai triệu đồng"),
+            ("Giá 200k thôi", "Giá 200k thôi"),
+            ("Giảm 15% cho 1.005 bạn", "Giảm 15 phần trăm cho 1.005 bạn"),
+            ("Điểm 3,5 và 21 người, 2.000.000 đồng", "Điểm 3,5 và 21 người, 2.000.000 đồng"),
+            ("Tiếng Đức A1 khó không? Học 2 năm rồi", "Tiếng Đức A1 khó không. Học 2 năm rồi"),
+            ("Giá 5,mình thấy ổn", "Giá 5, mình thấy ổn"),
             ("Mañana café 好 rất ngon", "Manana café rất ngon")
         ]
         for (input, expected) in cases {
@@ -31,6 +34,12 @@ final class TelexTypableTests: XCTestCase {
             XCTAssertEqual(output, expected, input)
             XCTAssertNoThrow(try Telex.keys(for: output), input)
         }
+    }
+
+    func testDigitsAreTypedAsTheyAreBetweenTelexWords() throws {
+        XCTAssertEqual(String(try Telex.keys(for: "A1")), "A1")
+        XCTAssertEqual(String(try Telex.keys(for: "Đức A1 2 năm")), "Dduwcs A1 2 nawm")
+        XCTAssertEqual(String(try Telex.keys(for: "iPhone15")), "iPhone15")
     }
 
     func testDecisionInsideFencesAndLongRepliesAreKept() throws {

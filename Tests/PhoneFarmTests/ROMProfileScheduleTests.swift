@@ -387,7 +387,7 @@ final class ROMProfileScheduleTests: XCTestCase {
                     return .init(submitted: true, readyForNext: true, message: "fixture")
                 }, closeThreads: {}, event: { _ in }, plan: { ThreadsLoop.makePlan { $0.lowerBound } },
                    cooldown: { 180 }, now: { clock.date }, sleep: { clock.advance(TimeInterval($0)) })
-            }, stopSession: { _ in true }, event: { _ in }, store: memory.store, turnSeconds: turn,
+            }, stopSession: { _ in true }, event: { _ in }, store: memory.store, turns: .fixed(turn...turn),
                now: { clock.date }, uptime: { clock.date.timeIntervalSince1970 }, sleepUntil: { clock.date = max(clock.date, $0) })
             XCTFail("Must stop")
         } catch Stop.done {}
@@ -429,5 +429,45 @@ final class ROMProfileScheduleTests: XCTestCase {
         XCTAssertEqual(trace, ["sent", "close"], "The comment finished, Threads stayed open a minute, then closed")
         XCTAssertEqual(state.counts.total, 1)
         XCTAssertEqual(state.nextSlot, 1, "The next slot is kept for the next visit")
+    }
+
+    func testTurnWaitsAreSpentBrowsingWithTheProfileOnThePhoneAndClosedBeforeASwitch() async throws {
+        let a = profile(10), b = profile(11), clock = Clock(), memory = MemoryStore()
+        var trace: [(String, String, Date)] = [], current = a.id, windowStart: [String: Date] = [:], sent = 0
+        do {
+            try await ROMProfileAlternation.run(profiles: [a, b], startingAt: a.id, prepare: { target in
+                if sent >= 12 { throw Stop.done }
+                if current != target.id { clock.advance(150); current = target.id }
+                trace.append(("prepare", target.id, clock.date))
+            }, runWindow: { profile, state in
+                try await ThreadsLoop.run(state: state, yieldAtCycleRest: true, round: { _, _, _, _, _ in
+                    clock.advance(240)
+                    windowStart[profile.id] = state.start
+                    sent += 1
+                    return .init(submitted: true, readyForNext: true, message: "fixture")
+                }, closeThreads: {}, event: { _ in }, plan: {
+                    // Forty minutes apart: after both profiles had a turn, the phone has time to wait.
+                    [.init(kind: .promotion, offset: 0, promotionNumber: 1), .init(kind: .ordinary, offset: 2400, promotionNumber: 1),
+                     .init(kind: .promotion, offset: 4800, promotionNumber: 2)]
+                }, cooldown: { 180 }, now: { clock.date }, sleep: { clock.advance(TimeInterval($0)) })
+            }, stopSession: { profile in trace.append(("close", profile.id, clock.date)); return true }, event: { _ in },
+               store: memory.store, turns: .fixed(15 * 60...15 * 60), browse: { profile, until in
+                XCTAssertEqual(profile.id, current, "Only the profile already on the phone browses")
+                if let start = windowStart[profile.id] {
+                    XCTAssertLessThan(clock.date, start.addingTimeInterval(TimeInterval(ThreadsLoop.activeSeconds)),
+                                      "No browsing once its window is over (four-hour rest)")
+                }
+                trace.append(("browse", profile.id, clock.date))
+                clock.date = max(clock.date, until)
+            }, now: { clock.date }, uptime: { clock.date.timeIntervalSince1970 }, sleepUntil: { clock.date = max(clock.date, $0) })
+            XCTFail("Must stop")
+        } catch Stop.done {}
+        let browses = trace.indices.filter { trace[$0].0 == "browse" }
+        XCTAssertFalse(browses.isEmpty, "Waits between turns are spent browsing")
+        for index in browses {
+            let next = trace[(index + 1)...].first { $0.0 != "browse" }
+            XCTAssertEqual(next?.0, "close", "Threads is closed after browsing, before anything else")
+            XCTAssertEqual(next?.1, trace[index].1)
+        }
     }
 }

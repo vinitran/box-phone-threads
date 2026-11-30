@@ -186,7 +186,7 @@ struct ThreadsFeedSheet: View {
                 Text(selected.text ?? "Bài có ảnh hoặc video.")
                     .font(.callout).lineLimit(4).textSelection(.enabled)
                 HStack {
-                    SecureField("API key ai.hoanxu.com", text: $apiKey)
+                    SecureField("API key vps.hoanxu.com", text: $apiKey)
                     Button("Gợi ý trả lời") { Task { await suggest(for: selected) } }
                         .disabled(selected.text?.isEmpty != false)
                 }
@@ -257,7 +257,7 @@ struct ThreadsFeedSheet: View {
                 status = "Đã bấm Đăng kèm 3 ảnh."
                 reply = ""
                 let output = try await AndroidAccessibility.read(adb: adb, serial: device.serial, entry: .threadsHomeAfterPost,
-                                                                 timeout: 45) { update in
+                                                                 timeout: 150) { update in
                     await MainActor.run { status = update.deviceProgress.message }
                 }
                 let line = output.output.split(whereSeparator: \.isNewline).last

@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>Phone Farm</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">Phone Farm</div>
+    <div class="count" id="count" title="Điện thoại đang kết nối"></div>
+    <div class="run" id="run" aria-live="polite"></div>
+    <div class="topbar-actions">
+      <button type="button" class="button" id="runButton" hidden></button>
+      <button type="button" class="button ghost" id="logButton">Nhật ký</button>
+      <button type="button" class="button ghost" id="logoutButton">Đăng xuất</button>
+    </div>
+  </header>
+
+  <section class="run-board" id="runBoard" hidden aria-label="Trạng thái các profile">
+    <div class="run-board-head">
+      <strong id="runBoardTitle">Luân phiên nhiều profile</strong>
+      <span class="run-board-rules" id="runBoardRules"></span>
+    </div>
+    <div class="run-rows" id="runRows" role="table" aria-label="Profile trong vòng chạy"></div>
+  </section>
+
+  <main class="layout">
+    <section class="grid" id="grid" aria-label="Điện thoại"></section>
+
+    <aside class="control" id="control" hidden aria-label="Điều khiển điện thoại">
+      <div class="screen-frame" id="frame">
+        <canvas id="screen" tabindex="-1"></canvas>
+        <div class="screen-status" id="screenStatus">Đang kết nối…</div>
+        <textarea id="keys" class="keys" aria-label="Bàn phím cho điện thoại" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+      </div>
+      <div class="tools">
+        <div class="tools-head">
+          <span class="tools-title" id="controlTitle"></span>
+          <button type="button" class="icon-button light" id="closeControl" aria-label="Đóng"></button>
+        </div>
+        <div class="tools-info" id="controlInfo"></div>
+        <div class="profile-box" id="profileBox">
+          <label class="profile-label" for="profileSelect">Profile trên máy</label>
+          <div class="profile-row">
+            <select id="profileSelect" aria-label="Chọn profile"></select>
+            <button type="button" class="button" id="switchProfile">Chuyển</button>
+            <button type="button" class="button danger" id="deleteProfile">Xoá</button>
+          </div>
+          <div class="profile-actions">
+            <button type="button" class="button ghost" id="changeProxy">Đổi proxy</button>
+            <button type="button" class="button ghost" id="newProfile">+ Tạo profile mới</button>
+          </div>
+          <div class="profile-note" id="profileNote" aria-live="polite"></div>
+        </div>
+        <div class="banner" id="lockBanner" hidden></div>
+        <div class="actions" id="actions"></div>
+        <form class="send-text" id="textForm">
+          <textarea id="textInput" rows="2" placeholder="Gõ chữ (có dấu) rồi Gửi"></textarea>
+          <button type="submit" class="button">Gửi</button>
+        </form>
+        <div class="nav" id="nav"></div>
+      </div>
+    </aside>
+  </main>
+
+  <section class="log-panel" id="logPanel" hidden aria-label="Nhật ký vòng chạy">
+    <div class="log-head">
+      <strong>Nhật ký vòng chạy</strong>
+      <button type="button" class="icon-button" id="closeLog" aria-label="Đóng nhật ký"></button>
+    </div>
+    <pre id="logText"></pre>
+  </section>
+
+  <dialog id="runDialog" class="wide">
+    <form method="dialog" id="runForm">
+      <h2>Luân phiên nhiều profile</h2>
+      <p>Mỗi lượt dài theo số profile đang được chạy (không nghỉ, không bị khoá): 45–60 phút với 1–2 profile, 25–40 phút với 3–4, 15–25 phút từ 5 profile. Trong lượt profile lướt feed và bình luận xen kẽ: 35 phút lướt của khung được chia đều cho các bình luận còn lại (khoảng 3,5 phút lướt trước mỗi bình luận, cách nhau ít nhất 3 phút), hết lượt mới đổi. Mỗi profile tối đa 10 bình luận và 35 phút lướt trong khung 2 giờ, chạm giới hạn thì nghỉ 2 giờ.</p>
+      <label class="field" id="runDeviceField" hidden>Điện thoại
+        <select id="runDevice"></select>
+      </label>
+      <div class="run-choices" id="runChoices" role="group" aria-label="Chọn profile"></div>
+      <label class="field" id="runPasswordField" hidden>Mật khẩu mở app (server nhớ trong bộ nhớ, không ghi ra đĩa)
+        <input type="password" id="runPassword" autocomplete="off">
+      </label>
+      <p class="form-error" id="runError" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="button ghost" id="cancelRun">Huỷ</button>
+        <button type="submit" class="button" id="runSubmit">Chạy</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="avatarDialog">
+    <form method="dialog" id="avatarForm">
+      <h2>Đổi ảnh đại diện &amp; Bio</h2>
+      <p id="avatarTarget"></p>
+      <p>AI viết một câu bio mới, app chọn ngẫu nhiên một ảnh trong thư mục ảnh đại diện, rồi đổi cả hai trong Threads (Edit profile) và kiểm tra lại bio trên trang hồ sơ. Threads phải đang đăng nhập ở profile này. Nhập mật khẩu mở app một lần để dùng AI; server nhớ trong bộ nhớ (không ghi ra đĩa) nên lần sau bấm là chạy luôn.</p>
+      <input type="password" id="avatarPassword" autocomplete="off" required aria-label="Mật khẩu mở app">
+      <p class="form-error" id="avatarError" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="button ghost" id="cancelAvatar">Huỷ</button>
+        <button type="submit" class="button">Đổi ngay</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="proxyDialog">
+    <form method="dialog" id="proxyForm">
+      <h2>Đổi proxy</h2>
+      <p id="proxyTarget"></p>
+      <p class="form-warn" id="proxyWarn" hidden>Đây là profile máy đang dùng. Lớp chặn mạng chỉ cho máy ra internet qua proxy đang lưu của nó, nên nếu proxy đó đã hỏng thì không thử được proxy mới. Khi đó hãy chuyển máy sang một profile có proxy tốt trước, rồi đổi proxy cho profile này.</p>
+      <p>App gọi thử HTTPS qua proxy mới trước khi lưu. Proxy lỗi hoặc trùng với profile khác thì không thay đổi gì. Không cần chuyển sang profile này; nếu đó là profile đang dùng, app kiểm tra lại mạng sau khi lưu.</p>
+      <label class="field">Proxy mới
+        <input type="password" id="proxyLine" placeholder="host:port:username:password" autocomplete="off" required>
+      </label>
+      <p class="form-error" id="proxyError" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="button ghost" id="cancelProxy">Huỷ</button>
+        <button type="submit" class="button">Kiểm tra và lưu proxy</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="createDialog">
+    <form method="dialog" id="createForm">
+      <h2>Tạo profile mới</h2>
+      <p>Profile mới là một user Android riêng và bắt buộc có proxy HTTP riêng (không trùng profile khác). App gọi thử HTTPS qua proxy trước khi tạo, sao lưu profile đang dùng, rồi chuyển máy sang profile mới.</p>
+      <label class="field">Tên profile (không bắt buộc)
+        <input type="text" id="newName" maxlength="40" autocomplete="off">
+      </label>
+      <label class="field">Nhãn tài khoản (không bắt buộc, ví dụ email đăng nhập)
+        <input type="text" id="newLabel" maxlength="120" autocomplete="off">
+      </label>
+      <label class="field">Proxy
+        <input type="password" id="newProxy" placeholder="host:port:username:password" autocomplete="off" required>
+      </label>
+      <p class="form-error" id="createError" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="button ghost" id="cancelCreate">Huỷ</button>
+        <button type="submit" class="button">Kiểm tra proxy và tạo</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

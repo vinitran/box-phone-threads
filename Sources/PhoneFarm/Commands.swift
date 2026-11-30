@@ -81,6 +81,11 @@ enum AndroidAccessibility {
             case "selecting_photos": message = "Đang chọn \(count)/3 ảnh · app_store.png ở giữa"
             case "photos_ready": message = "Đã kiểm tra đủ 3 ảnh đúng thứ tự"
             case "sending_reply": message = "Đang gửi bình luận"
+            case "post_settling": message = "Đã bấm Đăng · chờ Threads báo Posted"
+            case "post_uploading": message = "Threads đang đăng (Posting…)"
+            case "post_done": message = "Threads báo đã đăng (Posted)"
+            case "meta_ai_terms": message = "Đã tự đồng ý điều khoản Meta AI (lần đầu dùng Meta AI) · Threads đang đăng lại"
+            case "home_settling": message = "Đã về Trang chủ · dừng một chút"
             default: message = "Đang thao tác Threads"
             }
             return DeviceProgress(message: message, completed: completed, total: total)
@@ -95,6 +100,8 @@ enum AndroidAccessibility {
         case threadsRefresh = "ThreadsReader refresh"
         case threadsHomeAfterPost = "ThreadsReader home_after_post"
         case threadsScroll = "ThreadsReader scroll"
+        case threadsBrowse = "ThreadsReader browse"
+        case threadsUsername = "ThreadsReader username"
         case threadsAction = "ThreadsReader action"
         case threadsProfile = "ThreadsReader profile"
         case proxyCheck = "ProxyCheck"
@@ -229,6 +236,9 @@ final class RunningCommand: Sendable {
                     }
                 }
                 if !pendingLine.isEmpty { lineContinuation.yield(String(decoding: pendingLine, as: UTF8.self)) }
+                // Close the read end now instead of on deallocation: on Linux it otherwise stays open after
+                // every command, and a long run reaches the 1024 open-file limit ("Bad file descriptor").
+                try? reader.close()
                 self.exited.notify(queue: .global()) { [bytes] in
                     lineContinuation.finish()
                     continuation.resume(returning: CommandResult(

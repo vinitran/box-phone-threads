@@ -22,6 +22,8 @@ enum ROMProfileSchedule {
         /// Local calendar day (yyyy-MM-dd) that `commentsToday` counts.
         var day: String?
         var commentsToday = 0
+        /// When this profile last had the phone (turn mode picks the one that waited longest).
+        var lastVisit: Date?
     }
 
     /// Where a failure belongs. A device failure stops every profile; a profile failure locks
@@ -46,6 +48,9 @@ enum ROMProfileSchedule {
         let counts: ThreadsLoop.Counts
         let commentsToday: Int
         let health: Health
+        /// Feed browsing used in the current window, and when that window ends (nil before it starts or while resting).
+        var browsedSeconds = 0
+        var windowEnds: Date? = nil
 
         var phaseLabel: String {
             switch phase {
@@ -69,8 +74,10 @@ enum ROMProfileSchedule {
             var object: [String: Any] = [
                 "profileId": id, "name": name, "user": userID, "cycle": cycle,
                 "promotions": counts.promotions, "ordinary": counts.ordinary,
-                "commentsToday": commentsToday, "failures": health.failures, "status": phaseLabel
+                "commentsToday": commentsToday, "failures": health.failures, "status": phaseLabel,
+                "browsedSeconds": browsedSeconds
             ]
+            if let windowEnds { object["windowEnds"] = ISO8601DateFormatter().string(from: windowEnds) }
             switch phase {
             case .preparing: object["phase"] = "preparing"
             case .active: object["phase"] = "active"

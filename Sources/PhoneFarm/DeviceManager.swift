@@ -121,6 +121,7 @@ final class DeviceManager: ObservableObject {
     }
 
     private func recordResult(_ device: AndroidDevice, runID: String, message: String, hasIssue: Bool) {
+        if hasIssue { RunLog.error("Kết quả lượt: " + message) } else { RunLog.info("Kết quả lượt: " + message) }
         do { try storage?.finishRun(id: runID, message: message, hasIssue: hasIssue) }
         catch { storageError = error.localizedDescription }
         updateThreadsActivity(device, progress: DeviceProgress(message: message), hasIssue: hasIssue)
@@ -610,6 +611,10 @@ final class DeviceManager: ObservableObject {
         }
         reportActivity(device, progress: DeviceProgress(message: "Đang mở Threads để đổi ảnh đại diện và bio…"))
         do {
+            // Picking the new picture needs photo access; grant it so a new profile is not asked the first time.
+            if let adb = ToolPaths.adb() {
+                await MediaPermissions.grant(adb: adb, serial: device.serial, user: romProfiles[device.id]?.activeUser)
+            }
             let adb = try await launchThreads(device)
             let summary = try await ProfileAutomation.run(adb: adb, serial: device.serial, key: key) { message in
                 self.reportActivity(device, progress: DeviceProgress(message: message))
@@ -720,7 +725,70 @@ final class DeviceManager: ObservableObject {
         profileSchedules.removeValue(forKey: device.id)
     }
 
-    private func runThreadsLoopBody(_ device: AndroidDevice, state: ThreadsLoop.State? = nil, yieldAtCycleRest: Bool = false) async throws {
+    /// Browsing between comments in a profile-rotation run: what the card shows during a wait, what was
+    /// seen and liked, and when the next like is allowed (one gap for the phone, across its profiles).
+    @MainActor final class BrowseSession {
+        var label = ""
+        var issue: String?
+        var posts = 0
+        var likes = 0
+        var nextLikeAt = Date.distantPast
+    }
+
+    /// Before touching the phone: still connected, the proxy usable and the expected ROM profile in front.
+    private func checkThreadsReady(_ device: AndroidDevice) async throws {
+        guard devices.contains(where: { $0.serial == device.serial && $0.isReady }) else {
+            throw ThreadsLaunchError(errorDescription: "Điện thoại đang ngắt kết nối ADB.")
+        }
+        if romProxyDown.remove(device.id) != nil { throw ProfileProxyDown() }
+        if let reason = proxyBlockReason(device) {
+            // A tunnel that is reconnecting or dropped can come back; only a phone without a proxy stops the loop.
+            switch tether[device.id] {
+            case .needsProxy, nil: throw ThreadsStopError(errorDescription: reason + " Chu kỳ đã dừng.")
+            default: throw ThreadsLaunchError(errorDescription: reason)
+            }
+        }
+        do {
+            let session = try ROMRuntime.shared.session(device.serial)
+            if let session, let adb = ToolPaths.adb() {
+                try await ROMRuntime.checkForeground(session, adb: adb, serial: device.serial)
+                let client = ROMProfilesClient(adb: adb, serial: device.serial)
+                let current: ROMProfileList
+                do { current = try await client.list() } catch {
+                    try await Task.sleep(for: .seconds(5)) // One hiccup must not end the whole run.
+                    current = try await client.list()
+                }
+                guard current.active?.id == session.profileID, current.networkGuard?.protects(session.userID) == true else { throw ROMError.wrongProfile }
+            }
+        } catch { throw ThreadsStopError(errorDescription: error.localizedDescription) }
+    }
+
+    /// One browsing pass of about `seconds`: open Threads, scroll from the newest posts and like an
+    /// occasional one, showing the wait's label with what was seen and liked so far.
+    private func browseFeedPass(_ device: AndroidDevice, seconds: Int, browsing: BrowseSession) async throws {
+        let began = Date()
+        try await checkThreadsReady(device)
+        let adb = try await launchThreads(device)
+        // Opening Threads comes out of the pass, so it still ends before the next comment.
+        let left = seconds - Int(Date().timeIntervalSince(began).rounded(.up))
+        guard left >= 20 else { return }
+        let label = browsing.label, issue = browsing.issue
+        let postsBefore = browsing.posts, likesBefore = browsing.likes
+        let pass = try await ThreadsAutomation.browse(adb: adb, serial: device.serial, seconds: left,
+                                                      likeDelay: browsing.nextLikeAt.timeIntervalSinceNow) { update in
+            let parts = [label, "\(update.step) · đã xem \(postsBefore + update.seen) bài · thả tim \(likesBefore + update.likes)", issue]
+            self.updateThreadsActivity(device, progress: DeviceProgress(message: parts.compactMap { $0 }.joined(separator: " · ")))
+        }
+        browsing.posts += pass.seen
+        browsing.likes += pass.likes
+        browsing.nextLikeAt = Date().addingTimeInterval(pass.nextLikeIn)
+        if let problem = pass.issue { throw ThreadsAutomation.BrowseError(errorDescription: problem) }
+    }
+
+    /// `browsing` (profile-rotation runs only) keeps Threads open between comments to scroll the feed and
+    /// like an occasional post; a plain run closes Threads during its waits.
+    private func runThreadsLoopBody(_ device: AndroidDevice, state: ThreadsLoop.State? = nil, yieldAtCycleRest: Bool = false,
+                                    browsing: BrowseSession? = nil, policy: ThreadsLoop.Policy = .single) async throws {
         guard let storage else {
             throw ThreadsLaunchError(errorDescription: storageError ?? "Chưa mở được dữ liệu SQLite.")
         }
@@ -734,45 +802,35 @@ final class DeviceManager: ObservableObject {
         await refreshInstalledApps(device)
         let environment = try storage.threadsSettings().runEnvironment
         var lastIssue: String?
-        try await ThreadsLoop.run(state: state, yieldAtCycleRest: yieldAtCycleRest, round: { prepareFeed, cycle, ordinal, kind, deadline in
+        // The card during a wait: what the loop waits for, then what browsing is doing, then any issue.
+        let card = browsing ?? BrowseSession()
+        func showWait(_ detail: String? = nil) {
+            let parts = [card.label, detail, card.issue].compactMap { $0 }
+            self.updateThreadsActivity(device, progress: DeviceProgress(message: parts.joined(separator: " · ")))
+        }
+        let browse: ((Int) async throws -> Void)? = browsing.map { session in
+            { seconds in try await self.browseFeedPass(device, seconds: seconds, browsing: session) }
+        }
+        try await ThreadsLoop.run(state: state, policy: policy, yieldAtCycleRest: yieldAtCycleRest, round: { prepareFeed, cycle, ordinal, kind, deadline in
             try Task.checkCancellation()
-            guard self.devices.contains(where: { $0.serial == device.serial && $0.isReady }) else {
-                throw ThreadsLaunchError(errorDescription: "Điện thoại đang ngắt kết nối ADB.")
-            }
-            if self.romProxyDown.remove(device.id) != nil { throw ProfileProxyDown() }
-            if let reason = self.proxyBlockReason(device) {
-                // A tunnel that is reconnecting or dropped can come back; only a phone without a proxy stops the loop.
-                switch self.tether[device.id] {
-                case .needsProxy, nil: throw ThreadsStopError(errorDescription: reason + " Chu kỳ đã dừng.")
-                default: throw ThreadsLaunchError(errorDescription: reason)
-                }
-            }
-            do {
-                let session = try ROMRuntime.shared.session(device.serial)
-                if let session, let adb = ToolPaths.adb() {
-                    try await ROMRuntime.checkForeground(session, adb: adb, serial: device.serial)
-                    let client = ROMProfilesClient(adb: adb, serial: device.serial)
-                    let current: ROMProfileList
-                    do { current = try await client.list() } catch {
-                        try await Task.sleep(for: .seconds(5)) // One hiccup must not end the whole run.
-                        current = try await client.list()
-                    }
-                    guard current.active?.id == session.profileID, current.networkGuard?.protects(session.userID) == true else { throw ROMError.wrongProfile }
-                }
-            } catch { throw ThreadsStopError(errorDescription: error.localizedDescription) }
+            try await self.checkThreadsReady(device)
             let runID = try storage.startRun(device: device)
             let prefix = "Chu kỳ \(cycle) · \(kind.title) · Lượt \(ordinal) · "
             do {
                 let adb = try await self.launchThreads(device)
                 try await ThreadsAttachments.cleanupSubmitted(adb: adb, serial: device.serial)
+                let ownUsername = ((try? ROMRuntime.shared.session(device.serial)) ?? nil)
+                    .flatMap { ThreadsAutomation.handle(fromLabel: self.romThreadsUsername(serial: device.serial, profileID: $0.profileID)) }
                 let result = try await ThreadsAutomation.run(adb: adb, serial: device.serial, key: key,
-                                                             prepareFeed: prepareFeed, kind: kind, deadline: deadline) { progress in
+                                                             prepareFeed: prepareFeed, kind: kind, deadline: deadline,
+                                                             ownUsername: ownUsername) { progress in
                     self.updateThreadsActivity(device, progress: DeviceProgress(message: prefix + progress.message,
                                                                                completed: progress.completed, total: progress.total))
                 }
                 self.recordResult(device, runID: runID, message: prefix + result.message, hasIssue: result.hasIssue)
+                if let link = result.link { RunLog.info("[link] \(link)") }
                 return ThreadsLoop.Round(submitted: result.submitted, readyForNext: result.feedReady, message: result.message,
-                                         retryable: !result.mayHavePosted)
+                                         retryable: !result.mayHavePosted, postConfirmed: result.postConfirmed)
             } catch {
                 self.recordResult(device, runID: runID, message: prefix + (Task.isCancelled ? "Đã dừng." : error.localizedDescription), hasIssue: true)
                 if Task.isCancelled { throw CancellationError() }
@@ -782,7 +840,8 @@ final class DeviceManager: ObservableObject {
             guard let adb = ToolPaths.adb() else { throw ThreadsLaunchError(errorDescription: "Không tìm thấy ADB.") }
             let session = try ROMRuntime.shared.session(device.serial)
             try await ROMRuntime.checkForeground(session, adb: adb, serial: device.serial)
-            // The one-minute post-send grace period finishes before force-stop.
+            // A plain run closes Threads after the one-minute post-send grace period; a rotation run only
+            // after a skipped slot and at the end of the 3-hour window, since it spends its waits browsing.
             let user = session.map { String($0.userID) } ?? "current"
             let command = try RunningCommand(adb, arguments: ["-s", device.serial, "shell", "am", "force-stop", "--user", user, "com.instagram.barcelona"])
             let result = await command.result(timeout: 10)
@@ -816,11 +875,13 @@ final class DeviceManager: ObservableObject {
             DiagnosticLog.record("Nối lại mạng", reason: "Điện thoại không ra được internet qua proxy",
                                  raw: "Khởi động lại VPN và relay của điện thoại trước khi thử lại.", serial: device.serial)
             await self.startTether(device)
-        }, event: { event in
+        }, browse: browse, event: { event in
             switch event {
             case let .waiting(cycle, counts, slot, until):
                 self.nextThreadsRun[device.id] = until
-                self.updateThreadsActivity(device, progress: DeviceProgress(message: "Chu kỳ \(cycle) · \(counts.label) · Chờ lượt \(slot.kind.title.lowercased())"))
+                card.label = "Chu kỳ \(cycle) · \(counts.label) · Chờ lượt \(slot.kind.title.lowercased())"
+                card.issue = nil
+                showWait()
             case let .starting(cycle, counts, slot, _):
                 self.nextThreadsRun.removeValue(forKey: device.id)
                 self.activities[device.id]?.startedAt = Date()
@@ -830,23 +891,55 @@ final class DeviceManager: ObservableObject {
                 self.updateThreadsActivity(device, progress: DeviceProgress(message: "Chu kỳ \(cycle) · \(counts.label)"))
             case let .keepingOpen(cycle, counts, until):
                 self.nextThreadsRun[device.id] = until
-                self.updateThreadsActivity(device, progress: DeviceProgress(message: "Chu kỳ \(cycle) · \(counts.label) · Giữ Threads mở 1 phút trước khi thoát"))
+                if browsing != nil {
+                    card.label = "Chu kỳ \(cycle) · \(counts.label) · Vừa đăng · giữ Threads mở ít nhất 1 phút"
+                    card.issue = nil
+                    showWait()
+                } else {
+                    self.updateThreadsActivity(device, progress: DeviceProgress(message: "Chu kỳ \(cycle) · \(counts.label) · Giữ Threads mở 1 phút trước khi thoát"))
+                }
             case let .finishingWindow(cycle, counts, until):
                 self.nextThreadsRun[device.id] = until
-                self.updateThreadsActivity(device, progress: DeviceProgress(message: "Chu kỳ \(cycle) · \(counts.label) · Đã tắt Threads · chờ hết khung 3 giờ"
-                                                                           + (lastIssue.map { " · " + $0 } ?? "")))
+                card.label = "Chu kỳ \(cycle) · \(counts.label) · " + (browsing != nil ? "Chờ hết khung \(policy.windowLabel)" : "Đã tắt Threads · chờ hết khung \(policy.windowLabel)")
+                card.issue = lastIssue
+                showWait()
             case let .cycleResting(cycle, counts, until):
                 self.nextThreadsRun[device.id] = until
-                self.updateThreadsActivity(device, progress: DeviceProgress(message: "Chu kỳ \(cycle) · \(counts.label) · Hết khung 3 giờ · nghỉ 4 giờ trước chu kỳ \(cycle + 1)"
+                self.updateThreadsActivity(device, progress: DeviceProgress(message: "Chu kỳ \(cycle) · \(counts.label) · Hết khung \(policy.windowLabel) · nghỉ \(policy.restLabel) trước chu kỳ \(cycle + 1)"
                                                                            + (lastIssue.map { " · " + $0 } ?? "")))
             case let .retrying(cycle, counts, attempt, total, reason, until):
                 self.nextThreadsRun[device.id] = until
-                self.updateThreadsActivity(device, progress: DeviceProgress(message: "Chu kỳ \(cycle) · \(counts.label) · Lỗi: \(reason) · Đã khởi động lại Threads, thử lại lần \(attempt)/\(total)"))
+                card.label = "Chu kỳ \(cycle) · \(counts.label) · Lỗi: \(reason) · Đã khởi động lại Threads, thử lại lần \(attempt)/\(total)"
+                card.issue = nil
+                showWait()
             case let .skipped(cycle, counts, reason):
                 lastIssue = "Lượt trước bị bỏ qua sau \(ThreadsLoop.retryDelays.count) lần thử lại. Lỗi cuối: \(reason)"
                 self.updateThreadsActivity(device, progress: DeviceProgress(message: "Chu kỳ \(cycle) · \(counts.label) · " + lastIssue!))
             case let .windowAbandoned(_, _, reason):
                 lastIssue = "\(ThreadsLoop.failedSlotsBeforeRest) lượt liên tiếp lỗi, nghỉ đến chu kỳ sau rồi tự chạy lại. Lỗi cuối: \(reason)"
+            case let .ordinaryDropped(cycle, counts, left):
+                self.updateThreadsActivity(device, progress: DeviceProgress(
+                    message: "Chu kỳ \(cycle) · \(counts.label) · Đang trễ lịch: bỏ một lượt thông thường để kịp \(left) lượt giới thiệu còn lại"))
+            case let .browseFailed(reason, retryAt):
+                let seconds = max(1, Int(retryAt.timeIntervalSinceNow.rounded()))
+                showWait("Chưa lướt được feed: \(reason) · thử lại sau \(seconds) giây")
+            case let .finishingTurn(cycle, counts, until):
+                self.nextThreadsRun[device.id] = until
+                card.label = "Chu kỳ \(cycle) · \(counts.label) · Đủ bình luận của lượt · lướt feed đến hết lượt \(ROMProfileSchedule.Entry.time(until))"
+                card.issue = nil
+                showWait()
+            case let .limitReached(cycle, counts, reason, until):
+                self.nextThreadsRun[device.id] = until
+                let browsed = (state?.browsedSeconds).map { " · đã lướt \($0 / 60) phút" } ?? ""
+                self.updateThreadsActivity(device, progress: DeviceProgress(
+                    message: "Chu kỳ \(cycle) · \(counts.label)\(browsed) · Chạm giới hạn (\(reason)) · nghỉ \(policy.restLabel) đến \(ROMProfileSchedule.Entry.time(until))"))
+            }
+            let shown = self.activities[device.id]?.progress.message ?? ""
+            switch event {
+            case .retrying, .skipped, .windowAbandoned, .browseFailed:
+                RunLog.error("[\(RunLog.caseName(event))] \(shown)" + (lastIssue.map { " · " + $0 } ?? ""))
+            default:
+                RunLog.info("[\(RunLog.caseName(event))] \(shown)")
             }
         })
     }
@@ -1129,7 +1222,47 @@ extension DeviceManager {
     }
 
     func romAccountLabel(_ device: AndroidDevice, profile: ROMProfile) -> String {
-        (try? storage?.setting("rom.account.\(device.serial).\(profile.id)")) ?? ""
+        romAccountLabel(serial: device.serial, profileID: profile.id)
+    }
+    func romAccountLabel(serial: String, profileID: String) -> String {
+        ((try? storage?.setting("rom.account.\(serial).\(profileID)")) ?? nil) ?? ""
+    }
+
+    /// The Threads account last read from this profile, e.g. "@maitrangg.27 · Mai Trang". Kept apart from
+    /// the label typed by hand (often the login e-mail), which it never overwrites.
+    func romThreadsUsername(serial: String, profileID: String) -> String {
+        ((try? storage?.setting("rom.username.\(serial).\(profileID)")) ?? nil) ?? ""
+    }
+    /// The hand-typed label and the read username together, without repeating one that equals the other.
+    func romAccountSummary(serial: String, profileID: String) -> String {
+        let label = romAccountLabel(serial: serial, profileID: profileID), username = romThreadsUsername(serial: serial, profileID: profileID)
+        return [label, username == label ? "" : username].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    /// Replies to the post or reply a Threads link points to, from the profile on the phone now, and copies
+    /// the new reply's link (see ThreadsComment.replyToLink).
+    func replyToLink(_ device: AndroidDevice, link: String, text: String,
+                     progress: @escaping @MainActor @Sendable (DeviceProgress) -> Void = { _ in }) async throws -> ThreadsComment.LinkReply {
+        let adb = try await launchThreads(device)
+        let session = (try? ROMRuntime.shared.session(device.serial)) ?? nil
+        let username = session.flatMap { ThreadsAutomation.handle(fromLabel: romThreadsUsername(serial: device.serial, profileID: $0.profileID)) }
+        return try await ThreadsComment.replyToLink(adb: adb, serial: device.serial, link: link, reply: text,
+                                                    ownUsername: username, progress: progress)
+    }
+
+    /// Reads the Threads account signed in on the phone's current profile (Profile tab, then back Home)
+    /// and keeps it for that profile.
+    @discardableResult
+    func readThreadsAccount(_ device: AndroidDevice, profile: ROMProfile?) async throws -> ThreadsAutomation.ThreadsAccount {
+        let adb = try await launchThreads(device)
+        let account = try await ThreadsAutomation.readAccount(adb: adb, serial: device.serial)
+        if let profile {
+            do {
+                try storage?.saveSetting("rom.username.\(device.serial).\(profile.id)", value: account.label)
+                objectWillChange.send()
+            } catch { romErrors[device.id] = error.localizedDescription }
+        }
+        return account
     }
     func saveROMAccountLabel(_ device: AndroidDevice, profile: ROMProfile, label: String) {
         do {
@@ -1143,19 +1276,24 @@ extension DeviceManager {
     /// `resetHealth`: starting from the app counts as turning the chosen profiles back on. The headless
     /// launcher keeps saved lockouts so a restart loop cannot keep retrying a broken profile.
     func runRotatingThreads(_ device: AndroidDevice, profileIDs: Set<String>, mode: ROMProfileRotation.Mode = .restWindows,
-                            resetHealth: Bool = true, visitSeconds: TimeInterval = ROMProfileRotation.secondsPerProfile) {
+                            resetHealth: Bool = true, turns: ROMProfileRotation.TurnLength = .byProfiles) {
         guard romCanMutate(device), romDevices.contains(device.id), !romNeedsReconcile.contains(device.id),
               let list = romProfiles[device.id] else { return }
         let selected = list.profiles.filter { profileIDs.contains($0.id) }
         do {
-            if selected.count < 2 { throw ROMProfileAlternation.SelectionError() }
-            _ = try ROMProfileRotation.ordered(selected, startingAt: list.active?.id)
+            let minimum = mode == .turns ? 1 : 2
+            if selected.count < minimum { throw ROMProfileAlternation.SelectionError() }
+            _ = try ROMProfileRotation.ordered(selected, startingAt: list.active?.id, minimum: minimum)
         }
         catch { actionError = ActionError(title: "Chưa chạy được luân phiên profile", details: error.localizedDescription); return }
         guard runningThreads.insert(device.id).inserted else { return }
         activities[device.id] = Activity(progress: DeviceProgress(message: "Đang chuẩn bị chạy luân phiên profile"), startedAt: Date())
         threadsTasks[device.id] = Task {
             defer { finishThreadsTask(device) }
+            // Every wait of this run, between comments and between turns, is spent scrolling the feed.
+            let browsing = BrowseSession()
+            // Profiles whose Threads account this run has read (someone may have logged another account in).
+            var accountsRead: Set<String> = []
             do {
                 let prepare: @MainActor @Sendable (ROMProfile) async throws -> Void = { profile in
                     // An Android-user mutation must settle and reconcile even if Stop was pressed.
@@ -1165,7 +1303,40 @@ extension DeviceManager {
                     let session = ROMSession(profileID: profile.id, userID: profile.userID)
                     self.threadsSessions[device.id] = session
                     try await ROMTaskContext.$session.withValue(session) {
-                        try await self.runThreadsLoopBody(device, state: state, yieldAtCycleRest: true)
+                        // The first visit of every run reads which Threads account this profile holds: a saved name
+                        // goes stale when another account is logged in, and the comment link is looked up by it.
+                        if accountsRead.insert(profile.id).inserted {
+                            do {
+                                let account = try await self.readThreadsAccount(device, profile: profile)
+                                RunLog.info("[account] user \(profile.userID) là \(account.label)")
+                            } catch is CancellationError {
+                                throw CancellationError()
+                            } catch {
+                                RunLog.error("[account] user \(profile.userID): \(error.localizedDescription)")
+                            }
+                        }
+                        try await self.runThreadsLoopBody(device, state: state, yieldAtCycleRest: true, browsing: browsing,
+                                                          policy: .rotation)
+                    }
+                }
+                let browseBetweenTurns: @MainActor (ROMProfile, Date) async throws -> Void = { profile, until in
+                    let session = ROMSession(profileID: profile.id, userID: profile.userID)
+                    self.threadsSessions[device.id] = session
+                    self.nextThreadsRun[device.id] = until
+                    let next = self.profileRotation[device.id]?.next.name
+                    browsing.label = (next.map { "Chờ lượt \($0)" } ?? "Chờ lượt tiếp theo") + " · \(profile.name) lướt feed"
+                    browsing.issue = nil
+                    RunLog.info("[betweenTurns] user \(profile.userID) lướt feed đến \(ISO8601DateFormatter().string(from: until))")
+                    self.updateThreadsActivity(device, progress: DeviceProgress(message: browsing.label))
+                    try await ROMTaskContext.$session.withValue(session) {
+                        try await ThreadsLoop.browseWait(until: until, pass: { seconds in
+                            try await self.browseFeedPass(device, seconds: seconds, browsing: browsing)
+                        }, failed: { reason, retryAt in
+                            RunLog.error("[betweenTurns] user \(profile.userID) chưa lướt được feed: \(reason)")
+                            let seconds = max(1, Int(retryAt.timeIntervalSinceNow.rounded()))
+                            self.updateThreadsActivity(device, progress: DeviceProgress(
+                                message: browsing.label + " · Chưa lướt được feed: \(reason) · thử lại sau \(seconds) giây"))
+                        })
                     }
                 }
                 let stopSession: @MainActor @Sendable (ROMProfile) async -> Bool = { profile in
@@ -1173,6 +1344,15 @@ extension DeviceManager {
                 }
                 let event: @MainActor (ROMProfileRotation.Status) -> Void = { status in
                     self.profileRotation[device.id] = status
+                    let times = ISO8601DateFormatter()
+                    let who: (ROMProfile) -> String = { profile in
+                        let account = self.romAccountSummary(serial: device.serial, profileID: profile.id)
+                        return "user \(profile.userID)" + (account.isEmpty ? "" : " (\(account))")
+                    }
+                    RunLog.info("[rotation] \(status.profile.name) \(who(status.profile)) · tiếp theo \(status.next.name) \(who(status.next))"
+                        + (status.wakeAt.map { " · chờ đến " + times.string(from: $0) } ?? "")
+                        + (status.switchAt.map { " · đổi lúc " + times.string(from: $0) } ?? "")
+                        + (status.wakeAt == nil && status.switchAt == nil ? " · đang chuẩn bị" : ""))
                     if let wake = status.wakeAt {
                         self.nextThreadsRun[device.id] = wake
                         self.updateThreadsActivity(device, progress: DeviceProgress(message: "Đang nghỉ · chuẩn bị tiếp \(status.next.name) khi đến lịch · giữ nguyên profile hiện tại"))
@@ -1194,12 +1374,18 @@ extension DeviceManager {
                     store: store, classify: Self.failureScope,
                     schedule: { entries in self.profileSchedules[device.id] = entries },
                     notice: { profile, message in
+                        RunLog.error("[lock] user \(profile.userID): " + message)
                         DiagnosticLog.record("Tạm khóa profile", reason: message, raw: "User \(profile.userID) · \(profile.id)",
                                              serial: device.serial)
                         self.updateThreadsActivity(device, progress: DeviceProgress(message: message + " · chuyển sang profile khác"),
                                                    hasIssue: true)
                     },
-                    turnSeconds: mode == .turns ? visitSeconds : nil)
+                    info: { profile, message in
+                        RunLog.info("[rotation] user \(profile.userID): " + message)
+                        self.updateThreadsActivity(device, progress: DeviceProgress(message: message))
+                    },
+                    turns: mode == .turns ? turns : nil,
+                    policy: .rotation, browse: browseBetweenTurns)
             } catch {
                 let closed = await Task.detached { @MainActor in
                     await self.forceStopThreads(device, expectedUser: self.romProfiles[device.id]?.activeUser)
@@ -1296,6 +1482,8 @@ extension DeviceManager {
             } catch {
                 throw ProfileNotReady(errorDescription: "\(target.name): chưa cấu hình được Gboard. \(error.localizedDescription)")
             }
+            // A new profile would otherwise ask for photo access in the middle of its first comment with photos.
+            await MediaPermissions.grant(adb: adb, serial: device.serial, user: target.userID)
             await refreshInstalledApps(device)
             guard hasRequiredApps(device) else {
                 let missing = missingApps[device.id]?.map(\.name).joined(separator: ", ") ?? "chưa kiểm tra được ứng dụng"

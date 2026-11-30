@@ -4,6 +4,7 @@ import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.MotionEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.File;
@@ -13,6 +14,7 @@ import java.util.concurrent.ThreadLocalRandom;
 final class KeyboardTyper {
     private final UiAutomation automation;
     private final AccessibilityNodeInfo editor;
+    private final String packageName;
     private final KeyboardReader.Layout keyboard;
     private final File cancellationMarker;
     private final ThreadLocalRandom random = ThreadLocalRandom.current();
@@ -35,8 +37,19 @@ final class KeyboardTyper {
         if (editor == null) throw new TypingFailure("editor_changed");
         String expectedPackage = request.getString("packageName");
         if (!expectedPackage.contentEquals(editor.getPackageName())) throw new TypingFailure("editor_changed");
+        packageName = expectedPackage;
         if (request.optBoolean("requireEmpty") && !text().isEmpty()) throw new TypingFailure("draft_exists");
-        keyboard = KeyboardReader.layout(automation);
+        KeyboardReader.Layout layout = KeyboardReader.layout(automation);
+        // A keyboard left on its symbols page ("?123") shows few letters: go back to the letters first.
+        Rect letters = layout.keys.size() < 28 ? label(layout, "abc", "letters", "letter keyboard", "chữ cái", "bàn phím chữ") : null;
+        if (letters != null) {
+            tapPlain(letters);
+            for (int attempt = 0; attempt < 10 && layout.keys.size() < 28; attempt++) {
+                SystemClock.sleep(150);
+                layout = KeyboardReader.layout(automation);
+            }
+        }
+        keyboard = layout;
         if (keyboard.keys.size() < 28) throw new TypingFailure("keyboard_unavailable");
         cancellationMarker = new File(System.getenv("CLASSPATH"));
         minimum = Math.max(30, request.getInt("minimumDelay"));
@@ -76,6 +89,11 @@ final class KeyboardTyper {
             String word = normalize(segment.getString("text"));
             String keys = segment.getString("keys");
             String separator = segment.getString("separator");
+            String mention = segment.optString("mention");
+            if (!mention.isEmpty()) {
+                typeMention(mention, keys, separator);
+                continue;
+            }
             typeWord(word, keys, true);
             boolean addedSpace = !separator.isEmpty() && !word.isEmpty() && commitSuggestion(word);
             if (addedSpace && !separator.equals(" ")) {
@@ -145,8 +163,9 @@ final class KeyboardTyper {
         String name = String.valueOf(Character.toLowerCase(key));
         if (key == ' ') name = "space";
         if (key == '\n') name = "enter";
-        if ((key == ',' || key == '.') && !keyboard.keys.containsKey(name)) {
-            // Some fields (e.g. Threads' reply box) show no comma/period on the letters page.
+        if (!Character.isLetter(key) && key != ' ' && key != '\n' && !keyboard.keys.containsKey(name)) {
+            // Some fields (e.g. Threads' reply box) show no comma/period on the letters page;
+            // "@", digits and "_" always live on the symbols page.
             symbolKey(key, progress);
             return;
         }
@@ -154,6 +173,106 @@ final class KeyboardTyper {
         if (progress) {
             reportKey();
         }
+    }
+
+    /**
+     * A tag such as "@meta.ai": types "@" and the start of the handle (`keys`, cut by Swift before any letter
+     * Telex would change), then picks the exact handle from the app's suggestions, which inserts
+     * "@handle " with its space. Without that suggestion the typed part is removed again and typing stops,
+     * so a reply never goes out with a broken tag.
+     */
+    private void typeMention(String handle, String keys, String separator) throws Exception {
+        typeWord(keys, keys, true);
+        if (!pickMention(handle)) {
+            Rect delete = keyboard.keys.get("delete");
+            for (int typed = 0; typed < keys.length() && delete != null; typed++) {
+                tap(delete);
+                SystemClock.sleep(random.nextLong(60, 121));
+            }
+            throw new TypingFailure("mention_not_found");
+        }
+        // The picked suggestion sometimes inserts "@handle" without a space; the next word would then join the
+        // tag ("@meta.aicamr") and Telex would leave its tone keys as letters. Look at the box before going on.
+        String now = text();
+        boolean spaced = now.endsWith(" ") || now.endsWith("\u00a0");
+        if (separator.equals(" ") || separator.isEmpty()) {
+            if (!spaced) key(' ', !separator.isEmpty());
+            else if (!separator.isEmpty()) reportKey();
+        } else {
+            if (spaced) {
+                tap(keyboard.keys.get("delete"));
+                SystemClock.sleep(100);
+            }
+            key(separator.charAt(0), true);
+        }
+        pauseAfter(separator.isEmpty() ? " " : separator);
+    }
+
+    /** Taps the suggestion row showing exactly `handle` in the app (not the keyboard). */
+    private boolean pickMention(String handle) throws Exception {
+        for (int attempt = 0; attempt < 25; attempt++) {
+            SystemClock.sleep(200);
+            for (AccessibilityWindowInfo window : automation.getWindows()) {
+                if (window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) continue;
+                AccessibilityNodeInfo root = window.getRoot();
+                if (root == null || root.getPackageName() == null || !packageName.contentEquals(root.getPackageName())) continue;
+                AccessibilityNodeInfo row = exactText(root, handle, 0);
+                if (row == null) continue;
+                Rect bounds = new Rect();
+                row.getBoundsInScreen(bounds);
+                tap(bounds);
+                SystemClock.sleep(random.nextLong(450, 651));
+                // Some accounts (e.g. meta.ai at times) refuse tags: "Can't @mention … [OK]".
+                if (refusedMention()) throw new TypingFailure("mention_refused");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Closes Threads' "Can't @mention" dialog and empties the reply box; true if the dialog showed. */
+    private boolean refusedMention() {
+        for (AccessibilityWindowInfo window : automation.getWindows()) {
+            AccessibilityNodeInfo root = window.getRoot();
+            if (root == null || root.getPackageName() == null || !packageName.contentEquals(root.getPackageName())) continue;
+            if (containsText(root, "mention", 0) == null) continue;
+            AccessibilityNodeInfo ok = exactText(root, "OK", 0);
+            if (ok == null) continue;
+            AccessibilityNodeInfo button = ok;
+            while (button != null && !button.isClickable()) button = button.getParent();
+            if (button != null) button.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            SystemClock.sleep(400);
+            android.os.Bundle empty = new android.os.Bundle();
+            empty.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "");
+            editor.refresh();
+            editor.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, empty);
+            return true;
+        }
+        return false;
+    }
+
+    /** A dialog's message such as "Can't @mention": a short visible text containing `word`. */
+    private static AccessibilityNodeInfo containsText(AccessibilityNodeInfo node, String word, int depth) {
+        if (node == null || depth > 60 || !node.isVisibleToUser()) return null;
+        String text = String.valueOf(node.getText()).toLowerCase(java.util.Locale.ROOT);
+        if (!node.isEditable() && text.length() < 80 && (text.contains("can't @" + word) || text.contains("can’t @" + word)
+                || text.contains("không thể @") || text.contains("không thể nhắc"))) return node;
+        for (int index = 0; index < node.getChildCount(); index++) {
+            AccessibilityNodeInfo match = containsText(node.getChild(index), word, depth + 1);
+            if (match != null) return match;
+        }
+        return null;
+    }
+
+    private static AccessibilityNodeInfo exactText(AccessibilityNodeInfo node, String text, int depth) {
+        if (node == null || depth > 60 || !node.isVisibleToUser()) return null;
+        // The editor itself shows "@…" while typing; only a suggestion shows the bare handle.
+        if (!node.isEditable() && text.equalsIgnoreCase(String.valueOf(node.getText()).trim())) return node;
+        for (int index = 0; index < node.getChildCount(); index++) {
+            AccessibilityNodeInfo match = exactText(node.getChild(index), text, depth + 1);
+            if (match != null) return match;
+        }
+        return null;
     }
 
     /** Types a punctuation key from the symbols page ("?123"), then returns to the letters page. */
@@ -167,6 +286,9 @@ final class KeyboardTyper {
         for (int attempt = 0; attempt < 10 && target == null; attempt++) {
             page = KeyboardReader.layout(automation);
             target = page.keys.get(String.valueOf(key));
+            // The reader names only letters, comma, period and a few control keys; "@", digits and other
+            // symbols are kept under their plain label.
+            if (target == null) target = page.suggestions.get(String.valueOf(key));
             if (target == null) SystemClock.sleep(100);
         }
         if (target == null) throw new TypingFailure("keyboard_unavailable");
@@ -266,6 +388,14 @@ final class KeyboardTyper {
         CharSequence hint = android.os.Build.VERSION.SDK_INT >= 26 ? editor.getHintText() : null;
         if (hint != null && hint.length() > 0 && value.contentEquals(hint)) return "";
         return normalize(value);
+    }
+
+    /** A centre tap for the constructor, before the typing session's state is ready. */
+    private void tapPlain(Rect rect) throws Exception {
+        long down = SystemClock.uptimeMillis();
+        inject(down, MotionEvent.ACTION_DOWN, rect.exactCenterX(), rect.exactCenterY(), .6f);
+        try { SystemClock.sleep(80); }
+        finally { inject(down, MotionEvent.ACTION_UP, rect.exactCenterX(), rect.exactCenterY(), 0); }
     }
 
     private void tap(Rect rect) throws Exception {

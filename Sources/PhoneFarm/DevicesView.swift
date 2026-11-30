@@ -475,7 +475,7 @@ private struct DeviceCard: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(rotation.wakeAt.map { "Theo ca nghỉ · chờ chuẩn bị \(rotation.next.name) lúc \($0.formatted(date: .omitted, time: .shortened))" }
                              ?? (rotation.switchAt == nil ? "Luân phiên · đang chuẩn bị \(rotation.profile.name)"
-                             : rotation.mode == .restWindows ? "\(rotation.profile.name) · khung 3 giờ · tiếp: \(rotation.next.name)"
+                             : rotation.mode == .restWindows ? "\(rotation.profile.name) · khung \(ThreadsLoop.Policy.rotation.windowLabel) · tiếp: \(rotation.next.name)"
                              : "\(rotation.profile.name) · đổi sau \(remaining / 60):\(String(format: "%02d", remaining % 60)) · tiếp: \(rotation.next.name)"))
                         if rotation.mode == .restWindows, let seconds = rotation.preparationSeconds {
                             Text("Dự phòng chuyển và chuẩn bị: ~\(Int(ceil(seconds / 60))) phút · tự tăng theo thời gian đo")
@@ -488,8 +488,8 @@ private struct DeviceCard: View {
             } else if manager.romDevices.contains(device.id) {
                 Button("Chạy nhiều profile theo ca nghỉ…") { rotationMode = .restWindows }
                     .buttonStyle(.borderedProminent).disabled(!canUse || isRunning || !manager.romCanMutate(device))
-                    .help("Chọn từ hai profile trở lên: mỗi profile chạy khung 3 giờ rồi nghỉ 4 giờ, profile khác dùng máy trong lúc đó. Profile lỗi bị tạm khóa riêng.")
-                Button("Xoay profile theo lượt (~\(Int(ROMProfileRotation.secondsPerProfile / 60)) phút)…") { rotationMode = .turns }
+                    .help("Chọn từ hai profile trở lên. Mỗi profile một khung tối đa 2 giờ: tối đa 10 comment (5 giới thiệu, mỗi lần theo sau 1 thông thường) và 35 phút lướt feed; chạm giới hạn nào trước thì đóng Threads và nghỉ 2 giờ từ lúc đó (hết 2 giờ cũng nghỉ 2 giờ). Profile khác dùng máy trong lúc đó; profile lỗi bị tạm khóa riêng.")
+                Button("Luân phiên nhiều profile…") { rotationMode = .turns }
                     .buttonStyle(.bordered).disabled(!canUse || isRunning || !manager.romCanMutate(device))
             }
             let updatingProfile = manager.updatingProfile.contains(device.id)

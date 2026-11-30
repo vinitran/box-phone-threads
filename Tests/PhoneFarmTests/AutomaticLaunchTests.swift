@@ -32,13 +32,16 @@ final class AutomaticLaunchTests: XCTestCase {
 
     func testRotateProfilesTakesMinutesThenTheSameProfileArguments() throws {
         XCTAssertEqual(try AutomaticLaunchRequest.parse(["--rotate-profiles", "15", "test-device", "16", "17"]),
-                       AutomaticLaunchRequest(serial: "test-device", users: [16, 17], minutes: 15))
+                       AutomaticLaunchRequest(serial: "test-device", users: [16, 17], turns: .fixed(900...900)))
         XCTAssertNil(try AutomaticLaunchRequest.parse(["--run-profiles", "test-device", "16", "17"])?.minutes)
+        // Turns may run one profile alone (rest windows still need two).
+        XCTAssertEqual(try AutomaticLaunchRequest.parse(["--rotate-profiles", "15", "test-device", "16"]),
+                       AutomaticLaunchRequest(serial: "test-device", users: [16], turns: .fixed(900...900)))
         for args in [
             ["--rotate-profiles", "test-device", "16", "17"],
             ["--rotate-profiles", "4", "test-device", "16", "17"],
             ["--rotate-profiles", "61", "test-device", "16", "17"],
-            ["--rotate-profiles", "15", "test-device", "16"],
+            ["--rotate-profiles", "15", "bad;command", "16"],
             ["--rotate-profiles", "15", "test-device", "16", "16"],
             ["--rotate-profiles", "15"]
         ] { XCTAssertThrowsError(try AutomaticLaunchRequest.parse(args)) }

@@ -48,7 +48,7 @@ struct ROMProfilesSheet: View {
                                                     .foregroundStyle(profile.userID == list.activeUser ? .green : .secondary)
                                                 Text(profile.name).fontWeight(.medium)
                                             }
-                                            Text("User \(profile.userID) · \(manager.romAccountLabel(device, profile: profile).isEmpty ? "Chưa ghi nhãn Threads" : manager.romAccountLabel(device, profile: profile))")
+                                            Text("User \(profile.userID) · \(manager.romAccountSummary(serial: device.serial, profileID: profile.id).isEmpty ? "Chưa ghi nhãn Threads" : manager.romAccountSummary(serial: device.serial, profileID: profile.id))")
                                                 .font(.caption).foregroundStyle(.secondary)
                                             Text(profile.isDeleting ? "Đang xoá trên Android · bấm Làm mới" : profile.proxy?.address ?? "Chưa gắn proxy").font(.caption).foregroundStyle(.secondary)
                                         }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
@@ -63,7 +63,7 @@ struct ROMProfilesSheet: View {
                         }.disabled(!canMutate || list.profiles.count >= list.maxProfiles)
                         Button("Chạy nhiều profile theo ca nghỉ…") { rotationMode = .restWindows }
                             .buttonStyle(.borderedProminent).disabled(!manager.romCanMutate(device))
-                        Button("Xoay profile theo lượt (~\(Int(ROMProfileRotation.secondsPerProfile / 60)) phút)…") { rotationMode = .turns }
+                        Button("Luân phiên nhiều profile…") { rotationMode = .turns }
                             .disabled(!manager.romCanMutate(device))
                     }
                     Divider()
@@ -121,6 +121,17 @@ struct ROMProfilesSheet: View {
                     HStack {
                         TextField("Nhãn tài khoản Threads, ví dụ @ten", text: $account)
                         Button("Lưu nhãn") { manager.saveROMAccountLabel(device, profile: selected, label: account) }
+                        if selected.userID == list?.activeUser {
+                            // Reads the signed-in handle from the Profile tab of Threads in this profile.
+                            Button("Đọc từ Threads") {
+                                inputError = nil
+                                Task {
+                                    do {
+                                        try await manager.readThreadsAccount(device, profile: selected)
+                                    } catch { inputError = error.localizedDescription }
+                                }
+                            }.disabled(!canMutate)
+                        }
                     }
                     HStack {
                         Button(selected.userID == list?.activeUser ? "Đang dùng" : "Chuyển sang profile này") {

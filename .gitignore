@@ -2,3 +2,6 @@
 .swiftpm/
 .DS_Store
 gnirehtet-relay/target/
+
+# Web remote: scrcpy server jar copied from a scrcpy 5.0.1 release (see README)
+remote/scrcpy-server

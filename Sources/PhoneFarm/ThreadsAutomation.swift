@@ -29,6 +29,23 @@ enum ThreadsAutomation {
         let actionStatus: String
         /// What the phone showed when the action failed (see screenSummary in ThreadsReader).
         var screen: String?
+        /// After Post: whether Threads showed its posting notice and how long the phone waited for it.
+        var upload: Upload?
+        /// After Post with link capture: "copied" when the new comment's link went to the clipboard.
+        var link: String?
+    }
+
+    private struct Upload: Decodable {
+        let postingSeen: Bool
+        let postedSeen: Bool
+        let stillPosting: Bool
+        let waitMilliseconds: Int
+        /// Short texts about posting seen on screen meanwhile (to find a notice that was missed).
+        var notices: [String]?
+        /// Threads said "not posted" / "couldn't post" and never "Posted" afterwards.
+        var failedSeen: Bool?
+        /// The "Agree to Meta AI terms" sheet showed and was accepted.
+        var termsAccepted: Bool?
     }
 
     private struct ScrollResult: Decodable { let scrolled: Bool }
@@ -40,6 +57,10 @@ enum ThreadsAutomation {
         var feedReady = false
         /// Post was tapped but Threads did not confirm it, so the round must not be retried.
         var mayHavePosted = false
+        /// Threads showed "Posted" after Post, so the upload is done and Threads may close soon after.
+        var postConfirmed = false
+        /// The posted comment's link, copied from Threads (Share > Link) after "Posted".
+        var link: String?
     }
 
     private struct Interactions {
@@ -48,12 +69,15 @@ enum ThreadsAutomation {
         var warning: String?
         var needsNewPosts = false
         var mayHavePosted = false
+        /// The reply text that went out, to recognise our comment when its link is copied.
+        var postedText: String?
     }
 
     @MainActor
     static func run(adb: URL, serial: String, key: String,
                     prepareFeed: Bool = true,
                     kind: ThreadsCommentKind = .promotion, deadline: Date? = nil,
+                    ownUsername: String? = nil,
                     progress: @escaping @MainActor @Sendable (DeviceProgress) -> Void) async throws -> Result {
         try ThreadsLoop.checkDeadline(deadline)
         let settings = try PhoneFarmStore.shared.get().threadsSettings().validated(validateImages: kind.photoCount > 0)
@@ -93,10 +117,29 @@ enum ThreadsAutomation {
         if result.submitted {
             progress(DeviceProgress(message: "Đã bấm Đăng · đang về Trang chủ và làm mới"))
             do {
-                let home: ActionResult = try await read(adb: adb, serial: serial, entry: .threadsHomeAfterPost, progress: progress)
+                // The new comment's link is copied right after "Posted"; the clipboard is read before and after,
+                // so a link left there earlier is never taken for this comment's.
+                let before = await clipboardLink(adb: adb, serial: serial)
+                let options = AfterPostOptions(author: ownUsername ?? "", snippet: AfterPostOptions.snippet(interactions.postedText ?? ""))
+                let home: ActionResult = try await read(adb: adb, serial: serial, entry: .threadsHomeAfterPost,
+                                                        payload: JSONEncoder().encode(options), progress: progress)
+                if home.link == "copied", let link = await clipboardLink(adb: adb, serial: serial), link != before {
+                    result.link = link
+                    logger.info("Comment link: \(link, privacy: .public)")
+                    do { try PhoneFarmStore.shared.get().setLatestCommentURL(serial: serial, url: link) }
+                    catch { logger.error("Could not save the comment link") }
+                } else if let status = home.link, !status.isEmpty {
+                    logger.info("Comment link not copied: \(status, privacy: .public)")
+                }
+                result.postConfirmed = home.upload?.postedSeen ?? false
+                if let upload = home.upload {
+                    logger.info("After post: waited \(upload.waitMilliseconds) ms, posting seen \(upload.postingSeen), posted seen \(upload.postedSeen), still posting \(upload.stillPosting), failed \(upload.failedSeen ?? false), Meta AI terms accepted \(upload.termsAccepted ?? false), seen: \((upload.notices ?? []).joined(separator: " | "), privacy: .public)")
+                }
                 result.feedReady = home.actionStatus == "home_ready"
                 if !result.feedReady {
+                    let confirmed = result.postConfirmed
                     result = Result(message: summary + " · Chưa về được Trang chủ sau khi bấm Đăng.", hasIssue: true, submitted: true)
+                    result.postConfirmed = confirmed
                 }
             } catch is CancellationError { throw CancellationError() }
             catch {
@@ -104,6 +147,173 @@ enum ThreadsAutomation {
             }
         }
         return result
+    }
+
+    /// What the phone does right after Post: copy the new comment's link, found by its author or text.
+    struct AfterPostOptions: Encodable {
+        let captureLink = true
+        let author: String
+        let snippet: String
+
+        /// The last words of a reply (Gboard rarely changes them), to tell it from the account's other replies.
+        static func snippet(_ text: String) -> String {
+            let words = text.split(separator: " ").suffix(3).joined(separator: " ")
+            return String(words.suffix(24))
+        }
+    }
+
+    /// The handle in a stored account label such as "@maitrangg.27 · Mai Trang".
+    static func handle(fromLabel label: String) -> String? {
+        let first = label.components(separatedBy: " · ").first?.trimmingCharacters(in: .whitespaces) ?? ""
+        let handle = first.hasPrefix("@") ? String(first.dropFirst()) : first
+        return handle.range(of: #"^[A-Za-z0-9._]{1,30}$"#, options: .regularExpression) != nil ? handle : nil
+    }
+
+    /// The Threads link on the clipboard of the phone's current Android user, or nil. Android 10 lets the
+    /// ADB shell user read it (`service call clipboard 3` is getPrimaryClip there).
+    static func clipboardLink(adb: URL, serial: String) async -> String? {
+        var user = ((try? ROMRuntime.shared.session(serial)) ?? nil)?.userID
+        if user == nil, let current = try? RunningCommand(adb, arguments: ["-s", serial, "shell", "am", "get-current-user"]) {
+            user = Int(await current.result(timeout: 8).output.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        guard let user, let command = try? RunningCommand(adb, arguments: ["-s", serial, "shell", "service", "call", "clipboard", "3",
+                                                                           "s16", "com.android.shell", "i32", String(user)]) else { return nil }
+        return threadsLink(inClipboardParcel: await command.result(timeout: 10).output)
+    }
+
+    /// Decodes `service call` output (32-bit words of a Parcel, UTF-16 strings) and finds a Threads link in it.
+    static func threadsLink(inClipboardParcel output: String) -> String? {
+        var bytes: [UInt8] = []
+        for line in output.split(whereSeparator: \.isNewline) {
+            guard let colon = line.range(of: ": ") else { continue }
+            let words = line[colon.upperBound...].prefix { $0 != "'" }
+            for word in words.split(separator: " ") where word.count == 8 {
+                guard let value = UInt32(word, radix: 16) else { continue }
+                withUnsafeBytes(of: value.littleEndian) { bytes.append(contentsOf: $0) }
+            }
+        }
+        var units: [UInt16] = []
+        var index = 0
+        while index + 1 < bytes.count {
+            units.append(UInt16(bytes[index]) | UInt16(bytes[index + 1]) << 8)
+            index += 2
+        }
+        let text = String(decoding: units, as: UTF16.self)
+        guard let range = text.range(of: #"https://(www\.)?threads\.(com|net)/[A-Za-z0-9/@._?=&%+-]+"#, options: .regularExpression) else { return nil }
+        return String(text[range])
+    }
+
+    /// While browsing between comments: the chance to like a newly seen post once enough time has
+    /// passed since the last like, and that gap in seconds. About 20–30 likes an hour.
+    static let browseLikeChance = 0.3
+    static let browseLikeGapSeconds = 60...180
+
+    struct BrowsePass {
+        var seen = 0
+        var likes = 0
+        /// How long the next pass must still wait before it may like a post.
+        var nextLikeIn: TimeInterval = 0
+        /// Why the pass stopped before its time was up.
+        var issue: String?
+    }
+
+    struct BrowseProgress: Sendable {
+        let step: String
+        let seen: Int
+        let likes: Int
+    }
+
+    struct BrowseError: LocalizedError { let errorDescription: String? }
+
+    /// The Threads account signed in on the phone's current Android user.
+    struct ThreadsAccount: Sendable, Equatable {
+        let username: String
+        let fullName: String?
+        /// How the profile label shows it, e.g. "@maitrangg.27 · Mai Trang".
+        var label: String { "@" + username + (fullName.map { " · " + $0 } ?? "") }
+    }
+
+    private struct AccountResult: Decodable {
+        let actionStatus: String
+        var username: String?
+        var fullName: String?
+    }
+
+    /// Opens the Profile tab, reads the handle under the name and the display name, and goes back Home.
+    @MainActor
+    static func readAccount(adb: URL, serial: String) async throws -> ThreadsAccount {
+        let output = try await AndroidAccessibility.read(adb: adb, serial: serial, entry: .threadsUsername, timeout: 40)
+        try Task.checkCancellation()
+        guard output.status == 0, let line = output.output.split(whereSeparator: \.isNewline).last,
+              let result = try? JSONDecoder().decode(AccountResult.self, from: Data(line.utf8)) else {
+            throw DiagnosticLog.adbFailure("đọc username Threads", serial: serial, result: output, timeout: 40)
+        }
+        guard result.actionStatus == "username_read", let username = result.username, !username.isEmpty else {
+            throw BrowseError(errorDescription: "Chưa đọc được username trên trang cá nhân Threads (\(result.actionStatus)).")
+        }
+        let name = result.fullName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ThreadsAccount(username: username, fullName: name?.isEmpty == false ? name : nil)
+    }
+
+    private struct BrowseRequest: Encodable {
+        let seconds: Int
+        let likeDelay: Int
+        let likeChance: Double
+        let likeGapMin: Int
+        let likeGapMax: Int
+    }
+
+    private struct BrowseResult: Decodable {
+        let actionStatus: String
+        var stopReason: String?
+        var seen: Int?
+        var likes: Int?
+        var nextLikeIn: Int?
+    }
+
+    /// Scrolls the Home feed for about `seconds`: starts from the newest posts at the top, reads
+    /// each screen and likes an occasional post. Used to fill the waits between comments.
+    @MainActor
+    static func browse(adb: URL, serial: String, seconds: Int, likeDelay: TimeInterval,
+                       progress: @escaping @MainActor @Sendable (BrowseProgress) -> Void) async throws -> BrowsePass {
+        let request = BrowseRequest(seconds: seconds, likeDelay: Int(max(0, likeDelay) * 1000), likeChance: browseLikeChance,
+                                    likeGapMin: browseLikeGapSeconds.lowerBound, likeGapMax: browseLikeGapSeconds.upperBound)
+        // The pass begins with a feed refresh (up to 30 seconds) and can end in the middle of a like.
+        let timeout = seconds + 90
+        let output = try await AndroidAccessibility.read(adb: adb, serial: serial, entry: .threadsBrowse,
+                                                         timeout: timeout, payload: JSONEncoder().encode(request)) { update in
+            let step: String
+            switch update.stage {
+            case "browse_refreshing": step = "Đang về Trang chủ xem bài mới"
+            case "browse_liking": step = "Đang thả tim"
+            case "browsing": step = "Đang lướt feed"
+            default: return
+            }
+            await progress(BrowseProgress(step: step, seen: update.completed ?? 0, likes: update.total ?? 0))
+        }
+        try Task.checkCancellation()
+        guard output.status == 0, let line = output.output.split(whereSeparator: \.isNewline).last,
+              let result = try? JSONDecoder().decode(BrowseResult.self, from: Data(line.utf8)) else {
+            throw DiagnosticLog.adbFailure("lướt feed", serial: serial, result: output, timeout: timeout)
+        }
+        guard result.actionStatus == "browsed" else {
+            let reason = switch result.actionStatus {
+            case "draft_exists": "Threads đang có bình luận chưa gửi"
+            case "refresh_timeout": "feed chưa tải xong sau 30 giây"
+            default: "không thấy feed Trang chủ (\(result.actionStatus))"
+            }
+            throw BrowseError(errorDescription: reason)
+        }
+        var pass = BrowsePass(seen: result.seen ?? 0, likes: result.likes ?? 0,
+                              nextLikeIn: TimeInterval(result.nextLikeIn ?? 0) / 1000)
+        logger.info("Browsed \(pass.seen) posts, \(pass.likes) likes, stop \(result.stopReason ?? "?", privacy: .public)")
+        switch result.stopReason {
+        case "time_up", "cancelled", nil: break
+        case "feed_lost": pass.issue = "Threads rời khỏi feed trong lúc lướt"
+        case "scroll_unavailable": pass.issue = "không vuốt được feed"
+        case let reason?: pass.issue = "feed dừng giữa chừng (\(reason))"
+        }
+        return pass
     }
 
     @MainActor
@@ -179,6 +389,7 @@ enum ThreadsAutomation {
         switch status {
         case "reply_submitted":
             interactions.replies += 1
+            interactions.postedText = text
         case "draft_exists":
             interactions.warning = "Bài đã chọn đang có bình luận chưa gửi."
         case "draft_failed":
@@ -247,7 +458,9 @@ enum ThreadsAutomation {
         try Task.checkCancellation()
         let timeout: Int
         switch entry {
-        case .threadsRefresh, .threadsHomeAfterPost: timeout = 60
+        case .threadsRefresh: timeout = 60
+        // Up to a minute for Threads to finish posting, the feed refresh, then 10–15 s on Home.
+        case .threadsHomeAfterPost: timeout = 150
         case .threadsAutoFeed: timeout = 180
         case .threadsAction: timeout = 120
         default: timeout = 20

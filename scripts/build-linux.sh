@@ -26,8 +26,12 @@ else
     command -v docker >/dev/null || { printf '%s\n' "Cần Docker để build bản Linux trên macOS." >&2; exit 1; }
     # Named volumes keep the Linux build caches out of the Mac's .build and target folders.
     # SwiftPM writes Package.resolved next to Package.swift, so build from a writable copy of the sources.
-    docker run --rm --platform "$platform" -v "$PWD":/src:ro -v phone-farm-linux-swift:/build -v "$out":/out "$swift_image" \
+    # PHONE_FARM_APT_MIRROR (for example http://mirrors.edge.kernel.org/ubuntu) replaces archive.ubuntu.com
+    # when that host is unreachable.
+    docker run --rm --platform "$platform" -e PHONE_FARM_APT_MIRROR="${PHONE_FARM_APT_MIRROR:-}" \
+        -v "$PWD":/src:ro -v phone-farm-linux-swift:/build -v "$out":/out "$swift_image" \
         bash -c 'set -e
+            if [ -n "$PHONE_FARM_APT_MIRROR" ]; then sed -i "s|http://archive.ubuntu.com/ubuntu|$PHONE_FARM_APT_MIRROR|g" /etc/apt/sources.list; fi
             apt-get update -qq && apt-get install -y -qq libsqlite3-dev >/dev/null
             mkdir -p /work && tar -C /src --exclude=./.build --exclude=./gnirehtet-relay/target -cf - . | tar -C /work -xf -
             cd /work
@@ -64,7 +68,7 @@ rm -rf "$reader_dir" && mkdir -p "$reader_dir"
 javac --release 8 -classpath "$android_jar" -d "$reader_dir" android/*.java
 "$d8" --min-api 24 --lib "$android_jar" --output "$reader_dir" \
     "$reader_dir"/AccessibilitySession*.class "$reader_dir"/KeyboardReader*.class "$reader_dir"/ThreadsReader*.class \
-    "$reader_dir"/ProxyCheck.class "$reader_dir"/KeyboardTyper*.class "$reader_dir"/DeviceProfileReader.class "$reader_dir"/Gallery*.class "$reader_dir"/GboardSetup.class
+    "$reader_dir"/ProxyCheck.class "$reader_dir"/KeyboardTyper*.class "$reader_dir"/DeviceProfileReader.class "$reader_dir"/Gallery*.class "$reader_dir"/GboardSetup.class "$reader_dir"/ClipboardSetter.class "$reader_dir"/DisplayPower.class
 cp "$reader_dir/classes.dex" "$out/Resources/KeyboardReader.dex"
 fi
 

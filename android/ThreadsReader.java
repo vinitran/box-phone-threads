@@ -38,14 +38,19 @@ public final class ThreadsReader {
         boolean afterPost = args.length > 0 && args[0].equals("home_after_post");
         boolean action = args.length == 2 && args[0].equals("action");
         boolean profile = args.length == 2 && args[0].equals("profile");
+        boolean browse = args.length == 2 && args[0].equals("browse");
+        boolean username = args.length > 0 && args[0].equals("username");
         AccessibilitySession.run(automation -> {
             JSONObject result;
-            if (action || profile) {
+            if (action || profile || browse) {
                 JSONObject request = new JSONObject(new String(Base64.decode(args[1], Base64.DEFAULT), StandardCharsets.UTF_8));
-                result = profile ? updateProfile(automation, request) : perform(automation, request);
+                result = browse ? browseFeed(automation, request)
+                    : profile ? updateProfile(automation, request) : perform(automation, request);
             } else {
                 if (autoFeed) openFeed(automation);
-                if (afterPost) result = homeAfterPost(automation);
+                if (username) result = readUsername(automation);
+                else if (afterPost) result = homeAfterPost(automation, args.length == 2
+                    ? new JSONObject(new String(Base64.decode(args[1], Base64.DEFAULT), StandardCharsets.UTF_8)) : new JSONObject());
                 else if (refresh) result = refreshFeed(automation);
                 else if (scrollOnly) result = scroll(automation);
                 else result = read(automation, ThreadLocalRandom.current().nextInt(5, 11));
@@ -59,6 +64,10 @@ public final class ThreadsReader {
         if (action.equals("submit_reply")) return submitReply(automation, request);
         if (action.equals("attach_reply")) return attachReply(automation, request);
         if (action.equals("select_reply_photos")) return selectReplyPhotos(automation, request);
+        if (action.equals("link_target")) return openLinkTarget(automation, request);
+        if (action.equals("clear_reply")) return clearReply(automation);
+        // Copies the link of our reply shown on this page (author/snippet as for home_after_post).
+        if (action.equals("copy_link")) return outcome("link").put("link", copyPostedLink(automation, request));
         String target = request.getString("id");
         boolean stable = request.optBoolean("stable");
         boolean forward = request.optBoolean("forward");
@@ -100,7 +109,11 @@ public final class ThreadsReader {
                 if (button == null && match.body != null && click(match.body)) {
                     SystemClock.sleep(550);
                     Post detail = detailPost(automation);
-                    if (detail == null || !match.sameContent(detail)) return outcome("target_changed");
+                    // Comments do not check that the opened post is the chosen one (the owner's choice); likes still do.
+                    if (detail == null || (!action.equals("reply") && !match.sameContent(detail))) {
+                        return outcome("target_changed").put("phase", "open_detail")
+                            .put("reason", detail == null ? "detail_not_visible" : "detail_differs · " + oneLine(detail.author + " " + detail.token(true), 200));
+                    }
                     button = detail.controls.get(control);
                 }
                 if (button == null) return outcome("control_unavailable");
@@ -174,35 +187,37 @@ public final class ThreadsReader {
     private static JSONObject prepareReply(UiAutomation automation, Post match, AccessibilityNodeInfo button)
             throws Exception {
         if (!press(automation, button)) return outcome("control_unavailable");
+        // The post screen can take a few seconds to load, and while the keyboard slides in Threads reports the
+        // composer as not visible: wait up to about 5 seconds and accept a composer that is reported hidden.
         AccessibilityNodeInfo editor = null;
-        for (int attempt = 0; attempt < 10 && editor == null; attempt++) {
+        for (int attempt = 0; attempt < 30 && editor == null; attempt++) {
             SystemClock.sleep(160);
             AccessibilityNodeInfo root = threadsRoot(automation);
             if (fullReplyScreen(root)) {
                 return prepareFullReply(automation, match);
             }
-            AccessibilityNodeInfo detail = find(root, "PermalinkScreen");
-            Post displayed = detailPost(detail);
-            if (displayed != null && match.sameContent(displayed)) editor = find(detail, "permalink_inline_composer");
+            editor = find(find(root, "PermalinkScreen"), "permalink_inline_composer");
+            if (editor == null) editor = findAnywhere(root, "permalink_inline_composer");
         }
         if (editor == null) return outcome("composer_unavailable");
-        if (!editorText(editor).isEmpty()) return outcome("draft_exists");
-        if (!press(automation, editor)) return outcome("control_unavailable");
-        for (int attempt = 0; attempt < 12; attempt++) {
+        if (!editorText(editor).isEmpty() && !clearLeftoverDraft(editor)) return outcome("draft_exists");
+        // Tapping Reply usually focuses the composer already (keyboard up); tap it only when it is not.
+        if (!editor.isFocused() && !press(automation, editor)) return outcome("control_unavailable");
+        for (int attempt = 0; attempt < 20; attempt++) {
             SystemClock.sleep(180);
             AccessibilityNodeInfo root = threadsRoot(automation);
             if (fullReplyScreen(root)) return prepareFullReply(automation, match);
             AccessibilityNodeInfo detail = find(root, "PermalinkScreen");
             editor = find(detail, "permalink_inline_composer");
+            if (editor == null) editor = findAnywhere(root, "permalink_inline_composer");
             if (editor == null) continue;
-            if (!editorText(editor).isEmpty()) return outcome("draft_exists");
+            if (!editorText(editor).isEmpty() && !clearLeftoverDraft(editor)) return outcome("draft_exists");
+            // No check of which post the composer answers: type and post (the owner's choice).
             String context = replyContext(detail, match.author);
-            if (context != null) {
-                return outcome("reply_ready").put("target", context).put("author", match.author).put("composer", "inline")
-                    .put("postID", match.token(true));
-            }
+            return outcome("reply_ready").put("target", context != null ? context : match.author).put("author", match.author)
+                .put("composer", "inline").put("postID", match.token(true));
         }
-        return outcome("target_changed");
+        return outcome("composer_unavailable");
     }
 
     private static JSONObject prepareFullReply(UiAutomation automation, Post match) throws Exception {
@@ -212,19 +227,13 @@ public final class ThreadsReader {
         if (editor == null) return outcome("composer_unavailable");
         if (!editorText(editor).isEmpty()) return outcome("draft_exists");
         if (composerCarousel(editor) != null) return outcome("draft_exists");
-        Post quoted = inspectFullReplyPost(automation);
-        for (int attempt = 0; attempt < 6 && (quoted == null || !match.sameContent(quoted)); attempt++) {
-            SystemClock.sleep(180);
-            quoted = fullReplyPost(threadsRoot(automation));
-        }
-        if (quoted == null || !match.sameContent(quoted)) return targetMismatch("prepare_full", match, quoted);
         editor = revealFullReplyEditor(automation);
         if (editor == null || !press(automation, editor)) return outcome("composer_unavailable");
         editor = waitFor(automation, "new_thread_screen_composer");
         if (editor == null) return outcome("composer_unavailable");
         if (!editorText(editor).isEmpty()) return outcome("draft_exists");
-        return outcome("reply_ready").put("target", quoted.token(true)).put("author", quoted.author)
-            .put("composer", "full").put("postID", quoted.token(true));
+        return outcome("reply_ready").put("target", match.token(true)).put("author", match.author)
+            .put("composer", "full").put("postID", match.token(true));
     }
 
     private static void hideKeyboard(UiAutomation automation) {
@@ -299,10 +308,6 @@ public final class ThreadsReader {
             AccessibilityNodeInfo editor = find(threadsRoot(automation), "new_thread_screen_composer");
             if (editor == null) return outcome("composer_unavailable");
             hideKeyboard(automation);
-            Post quoted = inspectFullReplyPost(automation);
-            if (quoted == null || !quoted.author.equals(author) || !quoted.token(true).equals(target)) {
-                return outcome("target_changed");
-            }
             editor = revealFullReplyEditor(automation);
             if (request.optInt("photoCount") == 3 && !hasThreePhotos(automation)) return outcome("photos_changed");
             if (request.has("photoCount") && request.optInt("photoCount") == 0 && (editor == null || composerCarousel(editor) != null)) return outcome("photos_changed");
@@ -318,7 +323,7 @@ public final class ThreadsReader {
             AccessibilityNodeInfo detail = find(threadsRoot(automation), "PermalinkScreen");
             AccessibilityNodeInfo editor = find(detail, "permalink_inline_composer");
             AccessibilityNodeInfo submit = find(detail, "permalink_inline_composer_post_button");
-            if (editor == null || !target.equals(replyContext(detail, author))) return outcome("target_changed");
+            if (editor == null) continue;
             if (request.has("photoCount") && request.optInt("photoCount") == 0 && composerCarousel(editor) != null) return outcome("photos_changed");
             if (withPhoto) return openReplyGallery(automation, detail);
             if (submit != null) {
@@ -476,11 +481,9 @@ public final class ThreadsReader {
         if (composerCarousel(editor) != null) return outcome("draft_exists");
         if (fullReplyScreen(root)) {
             hideKeyboard(automation);
-            Post quoted = inspectFullReplyPost(automation);
-            if (quoted == null || !author.equals(quoted.author) || !postID.equals(quoted.token(true))) return outcome("target_changed");
             editor = revealFullReplyEditor(automation);
             root = threadsRoot(automation);
-        } else if (!request.getString("target").equals(replyContext(root, author))) return outcome("target_changed");
+        }
         progress("opening_photos", 0, 3);
         return openReplyGallery(automation, root);
     }
@@ -518,8 +521,6 @@ public final class ThreadsReader {
             if (fullReplyScreen(root) && find(root, "new_thread_screen_composer") != null) break;
         }
         hideKeyboard(automation);
-        Post quoted = inspectFullReplyPost(automation);
-        if (quoted == null || !author.equals(quoted.author) || !postID.equals(quoted.token(true))) return outcome("target_changed");
         revealFullReplyEditor(automation);
         if (!hasThreePhotos(automation)) return outcome("photos_failed");
         progress("photos_ready", 3, 3);
@@ -556,7 +557,7 @@ public final class ThreadsReader {
         if (gallery == null) gallery = findLabel(detail, "Gallery", "Thư viện");
         if (gallery == null) {
             AccessibilityNodeInfo attachments = findLabel(detail, "Add attachment", "Thêm tệp đính kèm");
-            if (attachments == null || !press(automation, attachments)) return outcome("gallery_unavailable");
+            if (attachments == null || !press(automation, attachments)) return galleryFailure(automation, "no_attachment_button");
             for (int attempt = 0; attempt < 8 && gallery == null; attempt++) {
                 SystemClock.sleep(150);
                 AccessibilityNodeInfo current = threadsRoot(automation);
@@ -568,8 +569,13 @@ public final class ThreadsReader {
                 if (gallery == null) gallery = findLabel(current, "Gallery", "Photo", "Photos", "Thư viện", "Ảnh");
             }
         }
-        if (gallery == null || !press(automation, gallery)) return outcome("gallery_unavailable");
+        if (gallery == null || !press(automation, gallery)) return galleryFailure(automation, gallery == null ? "no_gallery_button" : "gallery_tap_failed");
         return waitForGallery(automation, "reply_picker_open");
+    }
+
+    /** The gallery did not open: which step failed and what was on screen, for the log. */
+    private static JSONObject galleryFailure(UiAutomation automation, String step) throws JSONException {
+        return outcome("gallery_unavailable").put("phase", step).put("screen", screenSummary(automation));
     }
 
     private static boolean setText(AccessibilityNodeInfo editor, String value) {
@@ -762,7 +768,7 @@ public final class ThreadsReader {
                 if (find(root, "media_picker_grid_view") != null ||
                     (findLabel(find(root, "navigation_bar_title"), "Gallery", "Thư viện") != null
                      && findLabel(root, "Done", "Xong") != null)) return outcome(success);
-                if (expired) return outcome("gallery_unavailable");
+                if (expired) return galleryFailure(automation, "picker_not_shown");
             }
             SystemClock.sleep(150);
         }
@@ -806,9 +812,16 @@ public final class ThreadsReader {
             "Đang trả lời @" + author, "Trả lời " + author) != null;
     }
 
+    private static String[] replyLabels(String author) {
+        return new String[] { "Replying to @" + author, "Reply to " + author, "Đang trả lời @" + author, "Trả lời " + author };
+    }
+
     private static String replyContext(AccessibilityNodeInfo detail, String author) {
-        AccessibilityNodeInfo label = findLabel(detail, "Replying to @" + author, "Reply to " + author,
-            "Đang trả lời @" + author, "Trả lời " + author);
+        String[] labels = replyLabels(author);
+        // While the keyboard slides in, Threads can report the composer's "Reply to <author>" as not visible to
+        // the user. It still names the author whose post this screen (already matched when it opened) replies to.
+        AccessibilityNodeInfo label = findLabel(detail, labels);
+        if (label == null && detail != null) label = findLabelAnywhere(detail, labels);
         if (label == null || label.getParent() == null) return null;
         AccessibilityNodeInfo container = label.getParent();
         StringBuilder context = new StringBuilder(author);
@@ -816,9 +829,59 @@ public final class ThreadsReader {
             AccessibilityNodeInfo child = container.getChild(index);
             if (find(child, "permalink_inline_composer") != null) continue;
             String text = postContent(firstText(child));
-            if (!text.isEmpty()) context.append("\n").append(text);
+            // The empty inline composer shows its placeholder "Reply to <author>" as text, and typing replaces it.
+            // It only names the author (already in the context), so it is never part of what is compared.
+            if (!text.isEmpty() && !isReplyLabel(text, labels)) context.append("\n").append(text);
         }
         return context.toString();
+    }
+
+    private static boolean isReplyLabel(String text, String[] labels) {
+        for (String label : labels) if (label.equalsIgnoreCase(text)) return true;
+        return false;
+    }
+
+    /// After a failed check the comment typed into the inline composer is cleared, so the next attempt on this
+    /// post does not stop at "draft_exists". Only the inline composer; nothing is sent.
+    private static String clearTypedReply(AccessibilityNodeInfo root) {
+        AccessibilityNodeInfo editor = find(root, "permalink_inline_composer");
+        if (editor == null || editorText(editor).isEmpty()) return "";
+        AccessibilityNodeInfo field = editor.isEditable() ? editor : editableIn(editor);
+        if (field == null || !setText(field, "")) return " · chưa xoá được chữ đã gõ";
+        SystemClock.sleep(300);
+        return editorText(find(root, "permalink_inline_composer")).isEmpty() ? " · đã xoá chữ đã gõ" : " · chưa xoá được chữ đã gõ";
+    }
+
+    /// Text left in this post's inline composer by an earlier attempt that stopped before Post (the run's
+    /// account is only typed in by the run). Cleared so the round can go on; a draft with photos is left alone.
+    private static boolean clearLeftoverDraft(AccessibilityNodeInfo editor) {
+        if (composerCarousel(editor) != null) return false;
+        AccessibilityNodeInfo field = editor.isEditable() ? editor : editableIn(editor);
+        if (field == null || !setText(field, "")) return false;
+        SystemClock.sleep(300);
+        editor.refresh();
+        return editorText(editor).isEmpty();
+    }
+
+    /// Like find, but also returns a node Threads reports as not visible (scrolled, covered or animating).
+    private static AccessibilityNodeInfo findAnywhere(AccessibilityNodeInfo node, String target) {
+        if (node == null) return null;
+        if (id(node).equals(target)) return node;
+        for (int index = 0; index < node.getChildCount(); index++) {
+            AccessibilityNodeInfo match = findAnywhere(node.getChild(index), target);
+            if (match != null) return match;
+        }
+        return null;
+    }
+
+    private static AccessibilityNodeInfo editableIn(AccessibilityNodeInfo node) {
+        if (node == null) return null;
+        if (node.isEditable()) return node;
+        for (int index = 0; index < node.getChildCount(); index++) {
+            AccessibilityNodeInfo match = editableIn(node.getChild(index));
+            if (match != null) return match;
+        }
+        return null;
     }
 
     private static Post detailPost(UiAutomation automation) {
@@ -839,6 +902,72 @@ public final class ThreadsReader {
 
     private static JSONObject outcome(String status) throws JSONException {
         return new JSONObject().put("actionStatus", status);
+    }
+
+    /// The reply context read now (`replyContext`) differs from the one read when the composer opened. The reason
+    /// is one line for the run log: both contexts, whether the "Replying to" label exists at all (visible or not),
+    /// and what its container holds now, so a change Threads makes while typing can be told from a wrong post.
+    private static JSONObject contextMismatch(String phase, String expected, AccessibilityNodeInfo detail, String author) throws JSONException {
+        String actual = replyContext(detail, author);
+        StringBuilder reason = new StringBuilder(actual == null ? "reply_label_not_visible" : "context_changed");
+        reason.append(" · trước: ").append(oneLine(expected, 300)).append(" · sau: ").append(oneLine(actual, 300));
+        AccessibilityNodeInfo label = findLabelAnywhere(detail, replyLabels(author));
+        if (detail == null) reason.append(" · không thấy PermalinkScreen");
+        else if (label == null) reason.append(" · không có nhãn trả lời");
+        else {
+            reason.append(" · nhãn ").append(label.isVisibleToUser() ? "đang hiện" : "bị khuất");
+            AccessibilityNodeInfo container = label.getParent();
+            for (int index = 0; container != null && index < container.getChildCount() && index < 8; index++) {
+                AccessibilityNodeInfo child = container.getChild(index);
+                if (child == null) continue;
+                String name = id(child).isEmpty() ? string(child.getClassName()).replaceAll(".*\\.", "") : id(child);
+                reason.append(" · [").append(index).append("] ").append(name)
+                    .append(child.isVisibleToUser() ? "" : " (khuất)")
+                    .append(find(child, "permalink_inline_composer") != null ? " (ô soạn)" : "")
+                    .append(": ").append(oneLine(anyText(child), 80));
+            }
+        }
+        return outcome("target_changed").put("phase", phase).put("reason", reason.toString());
+    }
+
+    /// The full reply screen quotes another post (or none) than the one chosen.
+    private static JSONObject quoteMismatch(String phase, String author, String postID, Post quoted) throws Exception {
+        String reason = quoted == null ? "quote_not_visible"
+            : (!author.equals(quoted.author) ? "author_mismatch" : "content_mismatch")
+                + " · trước: " + author + " " + oneLine(postID, 200) + " · sau: " + quoted.author + " " + oneLine(quoted.token(true), 200);
+        return outcome("target_changed").put("phase", phase).put("reason", reason);
+    }
+
+    private static String oneLine(String text, int limit) {
+        if (text == null) return "null";
+        String line = text.replace("\n", " ⏎ ").trim();
+        return line.length() > limit ? line.substring(0, limit) + "…" : line;
+    }
+
+    /// Like findLabel, but also finds a node that is scrolled away or covered.
+    private static AccessibilityNodeInfo findLabelAnywhere(AccessibilityNodeInfo node, String... labels) {
+        if (node == null) return null;
+        for (String label : labels) {
+            if (label.equalsIgnoreCase(string(node.getText())) || label.equalsIgnoreCase(string(node.getContentDescription()))) return node;
+        }
+        for (int index = 0; index < node.getChildCount(); index++) {
+            AccessibilityNodeInfo match = findLabelAnywhere(node.getChild(index), labels);
+            if (match != null) return match;
+        }
+        return null;
+    }
+
+    /// The first text or description in this subtree, visible or not.
+    private static String anyText(AccessibilityNodeInfo node) {
+        if (node == null) return "";
+        String text = string(node.getText());
+        if (text.isEmpty()) text = string(node.getContentDescription());
+        if (!text.isEmpty()) return text;
+        for (int index = 0; index < node.getChildCount(); index++) {
+            text = anyText(node.getChild(index));
+            if (!text.isEmpty()) return text;
+        }
+        return "";
     }
 
     private static JSONObject targetMismatch(String phase, Post expected, Post actual) throws Exception {
@@ -902,6 +1031,165 @@ public final class ThreadsReader {
         AccessibilityNodeInfo feed = getFeed(automation);
         if (feed == null) return new JSONObject().put("stopReason", "feed_unavailable");
         return new JSONObject().put("scrolled", swipe(automation, bounds(feed)));
+    }
+
+    /**
+     * Passes the time between comments like a person: from Home (so new posts load at the top),
+     * read each screen for a few seconds, swipe on, and now and then like a post. Runs for
+     * "seconds", then reports what it saw. "likeDelay" (ms) carries the gap between likes across
+     * passes. Progress "browse_*" and "browsing" stages report completed = posts seen, total = likes.
+     */
+    private static JSONObject browseFeed(UiAutomation automation, JSONObject request) throws Exception {
+        ThreadLocalRandom random = ThreadLocalRandom.current();
+        long started = SystemClock.uptimeMillis();
+        long end = started + request.getLong("seconds") * 1_000L;
+        double likeChance = request.optDouble("likeChance", 0);
+        long gapMin = request.optLong("likeGapMin", 60) * 1_000L;
+        long gapMax = Math.max(gapMin, request.optLong("likeGapMax", 180) * 1_000L);
+        long nextLike = started + Math.max(0, request.optLong("likeDelay", 0));
+        LinkedHashSet<String> seen = new LinkedHashSet<>();
+        int likes = 0;
+        int swipes = 0;
+        int refreshes = 0;
+        String reason = "time_up";
+        boolean needsRefresh = true;
+        int screensWithoutNewPosts = 0;
+        while (SystemClock.uptimeMillis() < end) {
+            if (cancelled()) {
+                reason = "cancelled";
+                break;
+            }
+            if (needsRefresh) {
+                // Loading new posts can take half a minute; never let it run into the next comment.
+                if (refreshes > 0 && end - SystemClock.uptimeMillis() < 40_000) break;
+                progress("browse_refreshing", seen.size(), likes);
+                JSONObject refresh = refreshFeed(automation);
+                String status = refresh.optString("actionStatus");
+                if (!status.equals("home_ready")) {
+                    if (refreshes == 0) return refresh;
+                    reason = status;
+                    break;
+                }
+                refreshes++;
+                needsRefresh = false;
+                screensWithoutNewPosts = 0;
+            }
+            AccessibilityNodeInfo feed = getFeed(automation);
+            if (feed == null) {
+                // A stray tap can open a post or a profile: go back Home once before giving up.
+                openFeed(automation);
+                feed = getFeed(automation);
+                if (feed == null) {
+                    reason = "feed_lost";
+                    break;
+                }
+            }
+            int seenBefore = seen.size();
+            List<Post> visible = visiblePosts(feed);
+            for (Post post : visible) {
+                if (!post.isReadable() || post.isReply || !seen.add(post.token(true))) continue;
+                AccessibilityNodeInfo button = post.controls.get("like");
+                if (button == null || liked(button) || SystemClock.uptimeMillis() < nextLike
+                        || random.nextDouble() >= likeChance) continue;
+                AccessibilityNodeInfo root = threadsRoot(automation);
+                if (root == null || !uncovered(automation, root, bounds(button))) continue;
+                progress("browse_liking", seen.size(), likes);
+                if (!rest(Math.min(end, SystemClock.uptimeMillis() + random.nextLong(600, 1_801)))) break;
+                // Set before tapping, so a like Threads did not confirm is not retried right away.
+                nextLike = SystemClock.uptimeMillis() + random.nextLong(gapMin, gapMax + 1);
+                if (like(automation, post, button).optString("actionStatus").equals("liked")) likes++;
+            }
+            progress("browsing", seen.size(), likes);
+            screensWithoutNewPosts = seen.size() > seenBefore ? 0 : screensWithoutNewPosts + 1;
+            if (screensWithoutNewPosts >= 6) {
+                // The end of what Threads loaded, or a stuck list: start again from new posts at the top.
+                needsRefresh = true;
+                continue;
+            }
+            if (!dwell(visible, end) || SystemClock.uptimeMillis() >= end) continue;
+            feed = getFeed(automation);
+            if (feed == null) continue;
+            if (!swipe(automation, bounds(feed))) {
+                reason = cancelled() ? "cancelled" : "scroll_unavailable";
+                break;
+            }
+            swipes++;
+            SystemClock.sleep(random.nextLong(220, 421));
+        }
+        return new JSONObject().put("actionStatus", "browsed").put("stopReason", reason)
+            .put("seen", seen.size()).put("likes", likes).put("swipes", swipes).put("refreshes", refreshes)
+            .put("nextLikeIn", Math.max(0, nextLike - SystemClock.uptimeMillis()));
+    }
+
+    /**
+     * The signed-in account: opens the Profile tab, reads the handle under the name ("Username" node)
+     * and the display name, then goes back to Home. Changes nothing on the account.
+     */
+    /** Presses the Profile tab, first leaving a post page or showing a collapsed tab bar if needed. */
+    private static boolean openProfileTab(UiAutomation automation) throws Exception {
+        AccessibilityNodeInfo root = threadsRoot(automation);
+        if (root == null) return false;
+        AccessibilityNodeInfo tab = find(root, "barcelona_tab_profile");
+        // A post or reply screen hides the tab bar. After a reply Threads can stack two (the post, then its
+        // reply list), so go back up to three times until the tab bar shows.
+        for (int step = 0; step < 3 && tab == null; step++) {
+            AccessibilityNodeInfo back = find(threadsRoot(automation), "navigation_bar_back_button");
+            if (back == null || !press(automation, back)) break;
+            tab = waitFor(automation, "barcelona_tab_profile");
+        }
+        if (tab == null && getFeed(automation) != null) {
+            // Scrolling down collapses the tab bar; one swipe back up shows it again.
+            AccessibilityNodeInfo feed = getFeed(automation);
+            if (feed != null && swipe(automation, bounds(feed), false)) tab = waitFor(automation, "barcelona_tab_profile");
+        }
+        return tab != null && press(automation, tab);
+    }
+
+    private static JSONObject readUsername(UiAutomation automation) throws Exception {
+        AccessibilityNodeInfo root = threadsRoot(automation);
+        for (int attempt = 0; attempt < 25 && root == null; attempt++) {
+            SystemClock.sleep(200);
+            root = threadsRoot(automation);
+        }
+        if (root == null) return outcome("threads_unavailable");
+        if (!openProfileTab(automation)) return outcome("profile_unavailable").put("screen", screenSummary(automation));
+        String handle = "";
+        String fullName = "";
+        for (int attempt = 0; attempt < 40 && handle.isEmpty(); attempt++) {
+            SystemClock.sleep(250);
+            AccessibilityNodeInfo profile = find(threadsRoot(automation), "ProfileScreen");
+            handle = firstText(find(profile, "Username")).replaceFirst("^@", "").trim();
+            fullName = firstText(find(profile, "profile_screen_full_name")).trim();
+        }
+        AccessibilityNodeInfo home = find(threadsRoot(automation), "barcelona_tab_main_feed");
+        if (home != null) press(automation, home);
+        if (!handle.matches("[A-Za-z0-9._]{1,30}")) {
+            return outcome("username_unavailable").put("text", handle).put("screen", screenSummary(automation));
+        }
+        return outcome("username_read").put("username", handle).put("fullName", fullName);
+    }
+
+    /** Reading time for one screen while browsing; false once Phone Farm cancelled the run. */
+    private static boolean dwell(List<Post> posts, long end) {
+        int characters = 0;
+        for (Post post : posts) {
+            for (String text : post.text) characters += text.length();
+        }
+        ThreadLocalRandom random = ThreadLocalRandom.current();
+        long pause = random.nextLong(1_200, 3_501) + Math.min(4_000, characters * 6L);
+        // Now and then a post holds attention much longer.
+        if (random.nextDouble() < .15) pause += random.nextLong(4_000, 12_001);
+        return rest(Math.min(end, SystemClock.uptimeMillis() + pause));
+    }
+
+    /** Sleeps until the given uptime in short steps so Stop ends a long pause quickly. */
+    private static boolean rest(long until) {
+        while (!cancelled()) {
+            long left = until - SystemClock.uptimeMillis();
+            if (left <= 0) return true;
+            SystemClock.sleep(Math.min(250, left));
+        }
+        return false;
     }
 
     private static JSONObject refreshFeed(UiAutomation automation) throws Exception {
@@ -1003,19 +1291,454 @@ public final class ThreadsReader {
         }
     }
 
-    private static JSONObject homeAfterPost(UiAutomation automation) throws Exception {
-        // Only wait for the compose screen's navigation transition, never search
-        // for a posted comment or wait for server confirmation.
-        for (int attempt = 0; attempt < 30; attempt++) {
+    /**
+     * After Post: wait for the compose screen's navigation transition, then let Threads finish posting
+     * before going Home. Threads shows "Posting…" and then "✓ Posted" in a notice at the bottom; once
+     * Posted shows, a moment later is enough. Never searches for the posted comment itself.
+     */
+    private static JSONObject homeAfterPost(UiAutomation automation, JSONObject options) throws Exception {
+        boolean captureLink = options.optBoolean("captureLink");
+        String linkStatus = captureLink ? "not_posted" : "";
+        boolean navigated = false;
+        for (int attempt = 0; attempt < 30 && !navigated; attempt++) {
             if (cancelled()) return outcome("cancelled");
             AccessibilityNodeInfo root = threadsRoot(automation);
             AccessibilityNodeInfo editor = replyEditor(root);
             boolean navigationReady = root != null && (editor != null || getFeed(automation) != null
                 || find(root, "PermalinkScreen") != null || find(root, "barcelona_tab_main_feed") != null);
-            if (navigationReady && (editor == null || editorText(editor).isEmpty())) return refreshFeed(automation);
-            SystemClock.sleep(200);
+            navigated = navigationReady && (editor == null || editorText(editor).isEmpty());
+            if (!navigated) SystemClock.sleep(200);
         }
-        return outcome("home_unavailable");
+        if (!navigated) return outcome("home_unavailable");
+        ThreadLocalRandom random = ThreadLocalRandom.current();
+        UploadWatch upload = new UploadWatch();
+        progress("post_settling", 0, 0);
+        // The reply composer keeps the keyboard up, and it covers Threads' notice at the bottom.
+        hideKeyboard(automation);
+        // Stay on this screen until Posted (plus a moment), or 10–15 s if the notice does not show here.
+        // Copying the link needs the notice's View button, which only shows for a few seconds.
+        if (!upload.await(automation, SystemClock.uptimeMillis() + random.nextLong(10_000, 15_001), captureLink)) return outcome("cancelled");
+        if (captureLink && upload.posted()) linkStatus = copyPostedLink(automation, options);
+        JSONObject home = refreshFeed(automation);
+        if (!home.optString("actionStatus").equals("home_ready")) return home.put("upload", upload.json()).put("link", linkStatus);
+        progress("home_settling", 0, 0);
+        // The notice also shows over the feed: keep watching for Posted here if it has not shown yet.
+        boolean settled;
+        if (upload.posted()) {
+            settled = rest(SystemClock.uptimeMillis() + random.nextLong(3_000, 6_001));
+        } else {
+            settled = upload.await(automation, SystemClock.uptimeMillis() + random.nextLong(10_000, 15_001), captureLink);
+            if (settled && captureLink && upload.posted()) {
+                linkStatus = copyPostedLink(automation, options);
+                home = refreshFeed(automation);
+                settled = rest(SystemClock.uptimeMillis() + random.nextLong(3_000, 6_001));
+            }
+        }
+        if (!settled) return outcome("cancelled");
+        return home.put("upload", upload.json()).put("link", linkStatus);
+    }
+
+    /**
+     * Copies the link of the comment just posted to the clipboard (Phone Farm reads it from there):
+     * View on the "Posted" notice opens the comment, its Share > Link copies the URL. Our comment is
+     * found by its author (when known) and the end of its text. Changes nothing on the account.
+     */
+    private static String copyPostedLink(UiAutomation automation, JSONObject options) throws Exception {
+        String author = options.optString("author");
+        String snippet = options.optString("snippet");
+        // View on the notice opens the new comment; without it, the comment is usually right below the
+        // post just replied to, on the page we are on.
+        AccessibilityNodeInfo view = postedNoticeView(automation);
+        if (view != null && press(automation, view)) SystemClock.sleep(1_200);
+        Post mine = null;
+        for (int attempt = 0; attempt < 30 && mine == null; attempt++) {
+            if (attempt > 0) SystemClock.sleep(250);
+            AccessibilityNodeInfo list = find(find(threadsRoot(automation), "PermalinkScreen"), "IgLazyColumn");
+            if (list == null) {
+                if (view == null && attempt >= 3) break; // no post page here: try the profile instead
+                continue;
+            }
+            List<Post> own = new ArrayList<>();
+            Post byText = null;
+            for (Post post : visiblePosts(list)) {
+                if (!author.isEmpty() && !post.author.equals(author)) continue;
+                own.add(post);
+                // Gboard can still change a word, so the text only picks between several of our replies.
+                if (byText == null && !snippet.isEmpty() && postText(post).contains(snippet)) byText = post;
+            }
+            Post candidate = byText;
+            if (candidate == null && !author.isEmpty() && own.size() == 1) candidate = own.get(0);
+            if (candidate != null && candidate.controls.get("share") != null) {
+                mine = candidate;
+            } else if (candidate != null || attempt % 6 == 5) {
+                // The new reply often sits at the bottom with its Share button below the screen.
+                swipe(automation, bounds(list), true);
+                SystemClock.sleep(600);
+            }
+        }
+        if (mine != null) return copyShareLink(automation, mine);
+        // Threads sometimes says Posted only in a system notification (no View button), and replying from
+        // the feed leaves no post page open. The new reply is then the newest one on the profile's Replies tab.
+        if (!author.isEmpty()) return copyFromProfileReplies(automation, author, snippet, options.optInt("maxAgeMinutes", 5));
+        return view == null ? "no_view" : "own_post_not_found";
+    }
+
+    private static String postText(Post post) {
+        return String.join("\n", post.text).replace('\u00a0', ' ');
+    }
+
+    /** Taps Share on `post`, then Copy link; the link lands on this Android user's clipboard. */
+    private static String copyShareLink(UiAutomation automation, Post post) throws Exception {
+        if (!press(automation, post.controls.get("share"))) return "share_unavailable";
+        // The sheet slides up: tap "Copy link"/"Link" only once its button holds still, on the whole button (icon
+        // and label), and tap again if the sheet is still open afterwards (copying twice is harmless).
+        for (int tap = 0; tap < 2; tap++) {
+            AccessibilityNodeInfo link = settledShareLink(automation);
+            if (link == null) break;
+            if (!press(automation, link)) break;
+            for (int wait = 0; wait < 10; wait++) {
+                SystemClock.sleep(200);
+                if (shareLinkButton(threadsRoot(automation)) == null) return "copied";
+            }
+        }
+        if (shareLinkButton(threadsRoot(automation)) != null) back(automation);
+        // Phone Farm compares the clipboard before and after, so a tap that did not copy is still caught there.
+        return "copied";
+    }
+
+    private static AccessibilityNodeInfo shareLinkButton(AccessibilityNodeInfo root) {
+        AccessibilityNodeInfo label = findLabel(root, "Copy link", "Link", "Sao chép liên kết", "Liên kết");
+        if (label == null) return null;
+        // The label sits under its icon; the clickable parent is the whole button.
+        AccessibilityNodeInfo node = label;
+        for (int level = 0; level < 3 && node != null && !node.isClickable(); level++) node = node.getParent();
+        return node != null && node.isClickable() ? node : label;
+    }
+
+    private static AccessibilityNodeInfo settledShareLink(UiAutomation automation) {
+        Rect last = null;
+        for (int attempt = 0; attempt < 25; attempt++) {
+            SystemClock.sleep(200);
+            AccessibilityNodeInfo button = shareLinkButton(threadsRoot(automation));
+            if (button == null) { last = null; continue; }
+            Rect now = bounds(button);
+            if (last != null && last.equals(now) && !now.isEmpty()) return button;
+            last = now;
+        }
+        return null;
+    }
+
+    /** A post's age label from its header ("now", "45s", "3m" …) of at most `minutes`. */
+    private static boolean postedWithin(String label, int minutes) {
+        String text = label.trim().toLowerCase(Locale.ROOT);
+        if (text.matches("now|just now|vừa xong|bây giờ")) return true;
+        java.util.regex.Matcher age = java.util.regex.Pattern.compile("(\\d+)\\s*(s|giây|m|phút|h|giờ)").matcher(text);
+        if (!age.matches()) return false;
+        int value = Integer.parseInt(age.group(1));
+        String unit = age.group(2);
+        if (unit.equals("s") || unit.equals("giây")) return true;
+        if (unit.equals("m") || unit.equals("phút")) return value <= minutes;
+        return value * 60 <= minutes;
+    }
+
+    /**
+     * Profile → Replies, then this account's newest reply: only one posted within `maxAgeMinutes` (promotions
+     * share most of their wording, so an older reply must never be taken), preferring the one whose text ends
+     * like the reply just sent. Copies its link; the caller goes back to Home afterwards.
+     */
+    private static String copyFromProfileReplies(UiAutomation automation, String author, String snippet, int maxAgeMinutes) throws Exception {
+        if (!openProfileTab(automation)) return "profile_unavailable";
+        AccessibilityNodeInfo replies = null;
+        for (int attempt = 0; attempt < 30 && replies == null; attempt++) {
+            SystemClock.sleep(250);
+            AccessibilityNodeInfo profile = find(threadsRoot(automation), "ProfileScreen");
+            replies = findLabel(profile, "Replies", "Câu trả lời", "Trả lời");
+        }
+        if (replies == null) return "replies_tab_unavailable";
+        // The label itself is not clickable; its tab header is.
+        AccessibilityNodeInfo tab = replies;
+        while (tab != null && !tab.isClickable() && !id(tab).equals("TabHeaderItem")) tab = tab.getParent();
+        if (!press(automation, tab != null ? tab : replies)) return "replies_tab_unavailable";
+        SystemClock.sleep(1_500);
+        for (int attempt = 0; attempt < 24; attempt++) {
+            if (attempt > 0) SystemClock.sleep(400);
+            AccessibilityNodeInfo profile = find(threadsRoot(automation), "ProfileScreen");
+            AccessibilityNodeInfo list = find(profile, "IgLazyColumn");
+            if (list == null) continue;
+            Post newest = null;
+            Post byText = null;
+            boolean ownSeen = false;
+            for (Post post : visiblePosts(list)) {
+                if (!post.author.equals(author)) continue;
+                ownSeen = true;
+                if (!postedWithin(post.timeLabel, maxAgeMinutes)) continue;
+                if (newest == null) newest = post;
+                if (byText == null && !snippet.isEmpty() && postText(post).contains(snippet)) byText = post;
+            }
+            Post mine = byText != null ? byText : newest;
+            if (mine != null && mine.controls.get("share") != null) return copyShareLink(automation, mine);
+            // The header and our first reply sit low on the page: scroll until its Share button shows.
+            if (attempt % 3 == 2 || mine != null || !ownSeen) swipe(automation, bounds(profile), true);
+            if (attempt >= 12 && ownSeen && mine == null) break; // only older replies here
+        }
+        return "own_post_not_found";
+    }
+
+    /** The View button next to "Posted" on Threads' notice, while it shows. */
+    private static AccessibilityNodeInfo postedNoticeView(UiAutomation automation) {
+        for (int attempt = 0; attempt < 12; attempt++) {
+            try {
+                for (AccessibilityWindowInfo window : automation.getWindows()) {
+                    AccessibilityNodeInfo root = window.getRoot();
+                    if (root == null || root.getPackageName() == null || !PACKAGE.contentEquals(root.getPackageName())) continue;
+                    AccessibilityNodeInfo posted = findLabel(root, "Posted", "Đã đăng");
+                    for (AccessibilityNodeInfo box = posted == null ? null : posted.getParent(); box != null; box = box.getParent()) {
+                        AccessibilityNodeInfo view = findLabel(box, "View", "Xem");
+                        if (view != null) return view;
+                        if (box.getChildCount() > 6) break;
+                    }
+                }
+            } catch (RuntimeException ignored) {
+            }
+            SystemClock.sleep(150);
+        }
+        return null;
+    }
+
+    private static void back(UiAutomation automation) {
+        AccessibilitySession.requireProfile();
+        automation.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK);
+        SystemClock.sleep(400);
+    }
+
+    /**
+     * After Phone Farm opened a post link: finds the linked post by its author (the link names it; a reply
+     * shows inside its thread), opens its own page so the reply goes to that post and not the thread's
+     * first post, and prepares the reply box exactly like a feed reply.
+     */
+    /**
+     * After a reply that could not be typed: closes a dialog (OK) and empties the post page's reply box, so
+     * no half-typed draft stays behind. Only the box's text changes; nothing is posted.
+     */
+    private static JSONObject clearReply(UiAutomation automation) throws Exception {
+        AccessibilityNodeInfo ok = findLabel(threadsRoot(automation), "OK");
+        if (ok != null) {
+            press(automation, ok);
+            SystemClock.sleep(400);
+        }
+        AccessibilityNodeInfo detail = find(threadsRoot(automation), "PermalinkScreen");
+        AccessibilityNodeInfo editor = replyEditor(threadsRoot(automation));
+        if (editor == null) editor = findEditable(find(detail, "permalink_inline_composer"));
+        if (editor == null) return outcome("composer_unavailable");
+        if (!editorText(editor).isEmpty()) setText(editor, "");
+        SystemClock.sleep(300);
+        editor.refresh();
+        return outcome(editorText(editor).isEmpty() ? "cleared" : "not_cleared");
+    }
+
+    /**
+     * True on a post's own page whose reply box says "Reply to <author>". Before it is focused the box's
+     * label can use a non-breaking space, so spaces are normalised; after focusing, replyContext checks it.
+     */
+    private static boolean replyBoxFor(UiAutomation automation, String author) {
+        AccessibilityNodeInfo detail = find(threadsRoot(automation), "PermalinkScreen");
+        if (detail == null || find(detail, "permalink_inline_composer") == null) return false;
+        return hasLabel(detail, new String[] {"reply to " + author, "replying to @" + author, "trả lời " + author}, 0);
+    }
+
+    /**
+     * Any node whose text or description contains one of `needles` (lower case, spaces normalised). The reply
+     * box's placeholder reports itself as not visible, so visibility is not required (callers pass one screen).
+     */
+    private static boolean hasLabel(AccessibilityNodeInfo node, String[] needles, int depth) {
+        if (node == null || depth > 60) return false;
+        for (CharSequence value : new CharSequence[] {node.getText(), node.getContentDescription()}) {
+            String label = string(value).replace('\u00a0', ' ').replace('\u202f', ' ').toLowerCase(Locale.ROOT);
+            if (label.isEmpty() || label.length() > 120) continue;
+            for (String needle : needles) if (label.contains(needle.toLowerCase(Locale.ROOT))) return true;
+        }
+        for (int index = 0; index < node.getChildCount(); index++) {
+            if (hasLabel(node.getChild(index), needles, depth + 1)) return true;
+        }
+        return false;
+    }
+
+    private static JSONObject openLinkTarget(UiAutomation automation, JSONObject request) throws Exception {
+        String author = request.getString("author");
+        Post match = null;
+        for (int attempt = 0; attempt < 48 && match == null; attempt++) {
+            SystemClock.sleep(250);
+            AccessibilityNodeInfo detail = find(threadsRoot(automation), "PermalinkScreen");
+            AccessibilityNodeInfo list = detail != null ? find(detail, "IgLazyColumn") : getFeed(automation);
+            if (list == null) continue;
+            for (Post post : visiblePosts(list)) {
+                if (post.author.equals(author) && post.isReadable()) {
+                    match = post;
+                    break;
+                }
+            }
+            // Further down the opened thread, a few small swipes.
+            if (match == null && attempt % 12 == 11) swipe(automation, bounds(list), true);
+        }
+        if (match == null) return outcome("not_found").put("screen", screenSummary(automation));
+        // On the feed (or another post's page): open this post's own page first.
+        if (!replyBoxFor(automation, author)) {
+            if (match.body == null || !click(match.body)) return outcome("control_unavailable").put("screen", screenSummary(automation));
+            boolean opened = false;
+            for (int attempt = 0; attempt < 20 && !opened; attempt++) {
+                SystemClock.sleep(250);
+                opened = replyBoxFor(automation, author);
+            }
+            if (!opened) return outcome("target_changed").put("screen", screenSummary(automation));
+        }
+        // The page's own reply box says "Reply to <author>": reply there (the post's own Reply button can be
+        // below the screen under its photos). The box is checked again before Post, as for feed replies.
+        AccessibilityNodeInfo detail = find(threadsRoot(automation), "PermalinkScreen");
+        AccessibilityNodeInfo editor = find(detail, "permalink_inline_composer");
+        if (editor == null) return outcome("composer_unavailable");
+        if (!editorText(editor).isEmpty()) return outcome("draft_exists");
+        progress("opening_composer", 0, 0);
+        if (!press(automation, editor)) return outcome("control_unavailable");
+        for (int attempt = 0; attempt < 12; attempt++) {
+            SystemClock.sleep(180);
+            AccessibilityNodeInfo root = threadsRoot(automation);
+            if (fullReplyScreen(root)) return prepareFullReply(automation, match);
+            detail = find(root, "PermalinkScreen");
+            editor = find(detail, "permalink_inline_composer");
+            if (editor == null) continue;
+            if (!editorText(editor).isEmpty()) return outcome("draft_exists");
+            String context = replyContext(detail, author);
+            return outcome("reply_ready").put("target", context != null ? context : author).put("author", author)
+                .put("composer", "inline").put("postID", match.token(true));
+        }
+        return outcome("composer_unavailable");
+    }
+
+    /**
+     * Follows Threads' "Posting…" / "✓ Posted" notice, and Android's own upload notification, from the
+     * moment Post was tapped, for at most two minutes (three photos through a slow proxy can take over one).
+     */
+    private static final class UploadWatch {
+        private final long started = SystemClock.uptimeMillis();
+        private final long cap = started + 120_000;
+        private boolean postingSeen;
+        private boolean failedSeen;
+        private boolean termsAccepted;
+        private long postedAt = -1;
+        private String state = "";
+        /** Short texts about posting that were on screen, so a missed notice can be found in the log. */
+        private final LinkedHashSet<String> notices = new LinkedHashSet<>();
+
+        boolean posted() { return postedAt >= 0; }
+
+        /**
+         * Returns 2–4 s after Posted shows; otherwise once nothing is posting any more and `fallback` has
+         * passed, or at the cap. False once Phone Farm cancelled the run.
+         */
+        boolean await(UiAutomation automation, long fallback, boolean returnOnPosted) throws JSONException {
+            long settle = ThreadLocalRandom.current().nextLong(2_000, 4_001);
+            while (true) {
+                if (cancelled()) return false;
+                // Threads posts the reply once the terms are accepted; it shows them only to a first-time user.
+                if (acceptMetaAITerms(automation)) {
+                    termsAccepted = true;
+                    progress("meta_ai_terms", 0, 0);
+                    SystemClock.sleep(800);
+                }
+                String current = uploadState(automation, notices);
+                if (current.equals("failed")) {
+                    failedSeen = true;
+                    current = "";
+                }
+                // Android's notification only counts as done after this upload was seen in progress, so a
+                // "posted" left over from an earlier comment cannot end the wait early.
+                if (current.equals("posted_system")) current = postingSeen ? "posted" : "";
+                if (current.equals("posting") && !state.equals("posting")) progress("post_uploading", 0, 0);
+                if (current.equals("posted") && postedAt < 0) {
+                    postedAt = SystemClock.uptimeMillis();
+                    progress("post_done", 0, 0);
+                }
+                state = current;
+                postingSeen |= state.equals("posting");
+                long now = SystemClock.uptimeMillis();
+                if (postedAt >= 0 && (returnOnPosted || now >= postedAt + settle)) return true;
+                if (postedAt < 0 && !state.equals("posting") && now >= fallback) return true;
+                if (now >= cap) return true;
+                SystemClock.sleep(300);
+            }
+        }
+
+        JSONObject json() throws JSONException {
+            return new JSONObject().put("postingSeen", postingSeen).put("postedSeen", posted())
+                .put("failedSeen", failedSeen && !posted()).put("termsAccepted", termsAccepted)
+                .put("notices", new JSONArray(notices))
+                .put("stillPosting", !posted() && state.equals("posting"))
+                .put("waitMilliseconds", (posted() ? postedAt : SystemClock.uptimeMillis()) - started);
+        }
+    }
+
+    /**
+     * The first time an account tags Meta AI, Threads holds the reply behind "Agree to Meta AI terms"
+     * with a Continue button. The account owner chose to accept it automatically. True when pressed.
+     */
+    private static boolean acceptMetaAITerms(UiAutomation automation) {
+        AccessibilityNodeInfo root = threadsRoot(automation);
+        if (findLabel(root, "Agree to Meta AI terms", "Đồng ý với điều khoản của Meta AI", "Đồng ý điều khoản Meta AI") == null) return false;
+        AccessibilityNodeInfo button = findLabel(root, "Continue", "Tiếp tục");
+        return button != null && press(automation, button);
+    }
+
+    /** "posting" while Threads shows its upload notice, "posted" once it says the post went out, else "". */
+    private static String uploadState(UiAutomation automation, LinkedHashSet<String> notices) {
+        String state = "";
+        try {
+            for (AccessibilityWindowInfo window : automation.getWindows()) {
+                AccessibilityNodeInfo root = window.getRoot();
+                if (root == null) continue;
+                String found = uploadNotice(root, 0, notices, window.getType() + ":" + string(root.getPackageName()));
+                if (found.equals("posting")) return found;
+                if (found.equals("posted") || ((found.equals("posted_system") || found.equals("failed")) && (state.isEmpty() || state.equals("failed")))) state = found;
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return state;
+    }
+
+    /** Searches the whole tree: Compose nests the notice deeply, under containers that can report not visible. */
+    private static String uploadNotice(AccessibilityNodeInfo node, int depth, LinkedHashSet<String> notices, String window) {
+        if (node == null || depth > 120) return "";
+        String state = "";
+        for (CharSequence value : new CharSequence[] {node.getText(), node.getContentDescription()}) {
+            String text = string(value);
+            String label = text.toLowerCase(Locale.ROOT);
+            if (label.isEmpty() || label.length() > 60) continue;
+            boolean header = label.endsWith(" posted") || label.endsWith(" đã đăng");
+            if (!header && (label.contains("post") || label.contains("đăng") || label.equals("view") || label.equals("xem")) && notices.size() < 20) {
+                notices.add(window + (node.isVisibleToUser() ? " " : " (ẩn) ") + text.replace('\n', ' '));
+            }
+            if (!node.isVisibleToUser()) continue;
+            // "Reply not posted" / "Couldn't post" contain "post(ed)" too: they mean the upload failed.
+            boolean failed = label.contains("not posted") || label.contains("couldn't post") || label.contains("could not post")
+                || label.contains("không đăng được") || label.contains("chưa đăng");
+            // Android's status bar: "Threads notification: Reply posting…", later "…: Reply posted!".
+            if (label.startsWith("threads notification:") || label.startsWith("thông báo threads:")) {
+                if (failed) { if (state.isEmpty()) state = "failed"; continue; }
+                if (label.contains("posting") || label.contains("đang đăng")) return "posting";
+                if (label.contains("posted") || label.contains("đã đăng")) state = state.equals("posted") ? state : "posted_system";
+                continue;
+            }
+            if (failed && label.length() <= 40) { if (state.isEmpty()) state = "failed"; continue; }
+            if (label.startsWith("posting") || label.startsWith("đang đăng") || label.startsWith("uploading")
+                    || label.startsWith("đang tải lên")) return "posting";
+            // Whole labels only: post headers read "<author> posted".
+            if (label.matches("(posted|đã đăng)[.!…]*")) state = "posted";
+        }
+        for (int index = 0; index < node.getChildCount(); index++) {
+            String found = uploadNotice(node.getChild(index), depth + 1, notices, window);
+            if (found.equals("posting")) return found;
+            if (found.equals("posted") || ((found.equals("posted_system") || found.equals("failed")) && (state.isEmpty() || state.equals("failed")))) state = found;
+        }
+        return state;
     }
 
     private static boolean cancelled() {
@@ -1230,7 +1953,7 @@ public final class ThreadsReader {
             String author = label.endsWith(" posted") ? label.substring(0, label.length() - 7) : label;
             if (author.matches("[a-zA-Z0-9_.]+") && !author.equals("Verified")) post.author = author;
         }
-        if (post.timeLabel.isEmpty() && label.matches("(?iu)\\d+\\s*(s|m|h|d|w|giây|phút|giờ|ngày|tuần)")) {
+        if (post.timeLabel.isEmpty() && label.matches("(?iu)\\d+\\s*(s|m|h|d|w|giây|phút|giờ|ngày|tuần)|now|just now|vừa xong")) {
             post.timeLabel = label;
         }
         for (int index = 0; index < node.getChildCount(); index++) readHeader(node.getChild(index), post);

@@ -19,7 +19,7 @@ final class ProfileBioWorkflowTests: XCTestCase {
         })
         XCTAssertEqual(status, "bio_saved")
         XCTAssertEqual(stages, ["prepare", "type", "save"])
-        XCTAssertEqual(Set(values), ["Trân trọng ba điều giản dị."])
+        XCTAssertEqual(Set(values), ["Trân trọng 3 điều giản dị."])
     }
 
     func testInvalidBioDoesNotTouchThePhone() async throws {
