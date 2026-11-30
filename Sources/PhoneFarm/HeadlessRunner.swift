@@ -177,6 +177,8 @@ enum HeadlessRunner {
                     }
                     request = ROMRequest(operation: "proxy.set", userId: user, proxy: proxy)
                 }
+                // Checked from this computer first: no switch to the profile and no dependence on the phone's network.
+                if let proxy, request.proxy != nil { try await ProxyReachability.check(proxy) }
                 await manager.performROM(device, request: request)
                 var result = try outcome(of: change, manager: manager, device: device)
                 if case .setProxy(let user) = change {

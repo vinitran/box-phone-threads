@@ -159,7 +159,7 @@ struct ROMProfilesSheet: View {
                 SecureField("Dán host:port:username:password", text: $proxyLine).onSubmit { applyProxy() }
                 Text("Dán một dòng: host:port:username:password hoặc host:port nếu không cần xác thực. Thông tin lưu theo profile trong vùng root của điện thoại.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Text("Chỉ tạo profile sau khi gọi HTTPS và đọc IP thành công qua proxy. Proxy lỗi hoặc trùng host:cổng với profile khác sẽ dừng trước khi tạo.")
+                Text("Proxy được kiểm tra bằng một lệnh HTTPS ngay trên máy tính, không cần chuyển sang profile này. Proxy chạy được thì được lưu cho profile và dùng từ lần chuyển sang sau; proxy lỗi hoặc trùng host:cổng với profile khác sẽ dừng trước khi lưu.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Button(creating ? "Kiểm tra proxy và tạo profile" : "Kiểm tra và lưu proxy") { applyProxy() }
                     .buttonStyle(.borderedProminent).disabled(!canMutate || proxyLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -177,8 +177,13 @@ struct ROMProfilesSheet: View {
         guard canMutate, !busy else { return }
         do {
             let proxy = try ROMProxyConfiguration(line: proxyLine)
-            execute(ROMRequest(operation: creating ? "profile.create" : "proxy.set", userId: creating ? nil : selected?.userID,
-                               proxy: proxy, name: creating ? profileName : nil))
+            let request = ROMRequest(operation: creating ? "profile.create" : "proxy.set", userId: creating ? nil : selected?.userID,
+                                     proxy: proxy, name: creating ? profileName : nil)
+            // The proxy is tried from this computer first; saving it does not switch profiles.
+            Task {
+                do { try await ProxyReachability.check(proxy) } catch { inputError = error.localizedDescription; return }
+                execute(request)
+            }
         } catch { inputError = error.localizedDescription }
     }
     private func loadSelection(_ profile: ROMProfile) {
