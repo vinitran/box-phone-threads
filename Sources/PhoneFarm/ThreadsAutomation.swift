@@ -325,7 +325,8 @@ enum ThreadsAutomation {
         let attempted = try storage.attemptedReplies(serial: serial)
         let counts = Dictionary(grouping: feed.posts, by: \.stableID)
         let candidates = feed.posts.enumerated().compactMap { index, post -> ThreadsReplyAI.Candidate? in
-            guard counts[post.stableID]?.count == 1, let text = post.text, !text.isEmpty else { return nil }
+            guard counts[post.stableID]?.count == 1, let text = post.text, !text.isEmpty,
+                  ThreadsReplyAI.isVietnamese(text) else { return nil }
             let label = post.engagement["like"]?.lowercased() ?? ""
             let canLike = label.hasPrefix("like") || label.hasPrefix("thích")
             let canReply = post.engagement["reply"] != nil && !attempted.contains(post.stableID)
@@ -333,7 +334,7 @@ enum ThreadsAutomation {
             return .init(index: index + 1, text: text, canLike: canLike, canReply: canReply)
         }
         guard candidates.contains(where: \.canReply) else {
-            interactions.warning = "Chưa có bài mới đủ nội dung để bình luận."
+            interactions.warning = "Chưa có bài tiếng Việt mới đủ nội dung để bình luận."
             interactions.needsNewPosts = true
             return interactions
         }

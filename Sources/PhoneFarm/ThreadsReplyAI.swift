@@ -64,6 +64,17 @@ enum ThreadsReplyAI {
         let canReply: Bool
     }
 
+    /// True when the text is Vietnamese: at least three letters that only Vietnamese uses (đ, ă, ơ, ư and the
+    /// tone-marked vowels such as ạ ả ấ ầ ể ữ), so English, Chinese, Thai or French posts are skipped.
+    static func isVietnamese(_ text: String) -> Bool {
+        text.unicodeScalars.reduce(0) { count, scalar in
+            switch scalar.value {
+            case 0x0111, 0x0110, 0x0103, 0x0102, 0x01A1, 0x01A0, 0x01B0, 0x01AF, 0x1EA0...0x1EF9: return count + 1
+            default: return count
+            }
+        } >= 3
+    }
+
     static func choose(from posts: [Candidate], key: String, settings: ThreadsSettings,
                        kind: ThreadsCommentKind = .promotion, deadline: Date? = nil,
                        completion: Completion? = nil,
@@ -73,6 +84,7 @@ enum ThreadsReplyAI {
         let instruction = { (prompt: ThreadsSettings.ReplyPrompt) in """
             \(kind == .promotion ? "Chủ đề ưu tiên do người dùng cấu hình: " + settings.topics + ". Chọn đúng một bài canReply=true gần các chủ đề này nhất để bình luận." : "Chọn đúng một bài canReply=true có nội dung rõ ràng mà bạn có thể đóng góp câu trả lời hoặc câu hỏi cụ thể. Không ưu tiên chủ đề mua sắm hoặc tìm cơ hội quảng bá.")
             Soạn nội dung reply.text theo prompt trả lời ở dưới.
+            CHỈ chọn bài viết bằng tiếng Việt cho cả bình luận lẫn thả tim; không chọn bài tiếng Anh hoặc ngôn ngữ khác. Bình luận luôn viết bằng tiếng Việt.
             Chọn thêm đúng một bài canLike=true KHÁC bài bình luận để thả tim.
             \(kind == .promotion ? "Bài thả tim cũng ưu tiên gần các chủ đề đã cấu hình nhất trong các bài còn lại." : "Bài thả tim là một bài khác có nội dung rõ ràng, không cần thuộc chủ đề mua sắm.")
             Chỉ dùng like=null khi không có bài khác đủ điều kiện thả tim.

@@ -29,3 +29,12 @@ final class ProxyReachabilityTests: XCTestCase {
         catch let error as ROMError { if case .proxyNotWorking = error {} else { XCTFail("\(error)") } }
     }
 }
+
+final class VietnameseFilterTests: XCTestCase {
+    func testOnlyVietnamesePostsPass() {
+        XCTAssertTrue(ThreadsReplyAI.isVietnamese("Hôm nay trời đẹp quá, đi cà phê thôi mọi người"))
+        XCTAssertFalse(ThreadsReplyAI.isVietnamese("Just shipped a new feature today, so happy"))
+        XCTAssertFalse(ThreadsReplyAI.isVietnamese("今天天气很好 café résumé"))
+        XCTAssertFalse(ThreadsReplyAI.isVietnamese(""))
+    }
+}
