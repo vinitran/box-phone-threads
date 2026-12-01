@@ -276,7 +276,7 @@ final class TurnQueueTests: XCTestCase {
 
     func testRotateProfilesAcceptsAuto() throws {
         let auto = try AutomaticLaunchRequest.parse(["--rotate-profiles", "auto", "serial-1", "18", "19", "20"])
-        XCTAssertEqual(auto?.turns, .byProfiles)
+        XCTAssertEqual(auto?.turns, .standard)
         XCTAssertEqual(auto?.users, [18, 19, 20])
         XCTAssertNil(auto?.minutes)
         XCTAssertEqual(try AutomaticLaunchRequest.parse(["--rotate-profiles", "auto", "serial-1", "18"])?.users, [18])

@@ -25,6 +25,7 @@ final class DeviceManager: ObservableObject {
     @Published private(set) var romChecking: Set<String> = []
     @Published private(set) var romNeedsReconcile: Set<String> = []
     @Published private(set) var romBusy: Set<String> = []
+    @Published private(set) var romInstalling: Set<String> = []
     @Published private(set) var romProfiles: [String: ROMProfileList] = [:]
     @Published private(set) var romErrors: [String: String] = [:]
     @Published private(set) var romVerified: Set<String> = []
@@ -35,6 +36,8 @@ final class DeviceManager: ObservableObject {
     private var romPollFailures: [String: Int] = [:]
     /// Set when a failed round found the active profile's proxy without internet.
     private var romProxyDown: Set<String> = []
+    /// When each phone's network and exit IP were last checked during a Threads run (every 15 minutes).
+    private var lastNetworkCheck: [String: Date] = [:]
     private var identitiesChecked: Set<String> = []
 
     enum TetherState: Equatable {
@@ -763,6 +766,83 @@ final class DeviceManager: ObservableObject {
                 guard current.active?.id == session.profileID, current.networkGuard?.protects(session.userID) == true else { throw ROMError.wrongProfile }
             }
         } catch { throw ThreadsStopError(errorDescription: error.localizedDescription) }
+        try await checkNetworkIfDue(device)
+    }
+
+    nonisolated static let networkCheckSeconds: TimeInterval = 15 * 60
+
+    /// Every 15 minutes of a Threads run (before a comment or a browsing pass, never in the middle of one): is the
+    /// phone still online through its proxy? Logs the exit IP. When it is not, the profile's proxy is applied again,
+    /// then Wi-Fi is turned off and on and the proxy applied once more; still offline locks this profile (rotation)
+    /// or stops the run. A phone on the computer's tunnel has its tunnel restarted instead.
+    private func checkNetworkIfDue(_ device: AndroidDevice) async throws {
+        if let last = lastNetworkCheck[device.id], Date().timeIntervalSince(last) < Self.networkCheckSeconds { return }
+        lastNetworkCheck[device.id] = Date()
+        guard let adb = ToolPaths.adb() else { return }
+        guard let session = (try? ROMRuntime.shared.session(device.serial)) ?? nil else {
+            // Not a ROM profile: a phone online through the computer's tunnel.
+            guard case .on = tether[device.id] else { return }
+            if let ip = await USBTether.publicIP(adb: adb, serial: device.serial) {
+                RunLog.info("[net] mạng ổn · IP \(ip)")
+                return
+            }
+            RunLog.error("[net] điện thoại không ra được internet · khởi động lại VPN và relay")
+            DiagnosticLog.record("Nối lại mạng", reason: "Kiểm tra định kỳ: điện thoại không ra được internet",
+                                 raw: "Khởi động lại VPN và relay của điện thoại.", serial: device.serial)
+            await startTether(device)
+            return
+        }
+        let user = session.userID
+        let client = ROMProfilesClient(adb: adb, serial: device.serial)
+        func egress() async -> String? {
+            try? await client.call(ROMRequest(operation: "proxy.egress", userId: user), timeout: 60).egressIP
+        }
+        if let ip = await egress() {
+            RunLog.info("[net] user \(user) mạng ổn · IP \(ip)")
+            return
+        }
+        for step in 0..<2 {
+            try Task.checkCancellation()
+            let action = step == 0 ? "áp lại proxy" : "tắt/bật Wi-Fi rồi áp lại proxy"
+            RunLog.error("[net] user \(user) không ra được internet qua proxy · \(action)")
+            updateThreadsActivity(device, progress: DeviceProgress(message: "Mất mạng qua proxy · đang \(action)"), hasIssue: true)
+            if step == 1 { await Self.restartWifi(adb: adb, serial: device.serial) }
+            do { try await reapplyROMProxy(client: client, adb: adb, serial: device.serial, user: user) }
+            catch { RunLog.error("[net] user \(user) chưa áp lại được proxy: \(error.localizedDescription)") }
+            try await Task.sleep(for: .seconds(5))
+            if let ip = await egress() {
+                RunLog.info("[net] user \(user) đã nối lại mạng (\(action)) · IP \(ip)")
+                DiagnosticLog.record("Nối lại mạng", reason: "Kiểm tra định kỳ: proxy không ra internet",
+                                     raw: "User \(user): đã \(action), IP \(ip).", serial: device.serial)
+                return
+            }
+        }
+        lastNetworkCheck[device.id] = nil // Check again on the next visit.
+        DiagnosticLog.record("Proxy không ra internet", reason: "Kiểm tra định kỳ",
+                             raw: "User \(user): áp lại proxy và tắt/bật Wi-Fi vẫn không ra internet.", serial: device.serial)
+        throw ProfileProxyDown()
+    }
+
+    /// Applies the profile's saved proxy again (read on the phone, sent back through stdin; never logged).
+    private func reapplyROMProxy(client: ROMProfilesClient, adb: URL, serial: String, user: Int) async throws {
+        let read = try RunningCommand(adb, arguments: ["-s", serial, "shell", "su", "-c",
+                                                       "'cat /data/adb/romprofiles/profiles/user-\(user).json'"])
+        let result = await read.result(timeout: 20)
+        guard result.status == 0, let object = try? JSONSerialization.jsonObject(with: result.data) as? [String: Any],
+              let proxy = object["proxy"] as? [String: Any], let host = proxy["host"] as? String,
+              let port = (proxy["port"] as? NSNumber)?.intValue else { throw ROMError.proxyRequired }
+        let config = try ROMProxyConfiguration(host: host, port: String(port), username: proxy["username"] as? String ?? "",
+                                               password: proxy["password"] as? String ?? "")
+        _ = try await client.call(ROMRequest(operation: "proxy.set", userId: user, proxy: config), timeout: 120)
+    }
+
+    /// Wi-Fi off and on (only when it is on), then time to reconnect. The phone's Wi-Fi can stop answering after
+    /// a few hours while still showing connected; this is what brings it back.
+    private static func restartWifi(adb: URL, serial: String) async {
+        let state = await (try? RunningCommand(adb, arguments: ["-s", serial, "shell", "settings", "get", "global", "wifi_on"]))?.result(timeout: 10)
+        guard let state, String(decoding: state.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "1" else { return }
+        _ = await (try? RunningCommand(adb, arguments: ["-s", serial, "shell", "svc wifi disable; sleep 3; svc wifi enable"]))?.result(timeout: 20)
+        try? await Task.sleep(for: .seconds(25))
     }
 
     /// One browsing pass of about `seconds`: open Threads, scroll from the newest posts and like an
@@ -1278,7 +1358,7 @@ extension DeviceManager {
     /// `resetHealth`: starting from the app counts as turning the chosen profiles back on. The headless
     /// launcher keeps saved lockouts so a restart loop cannot keep retrying a broken profile.
     func runRotatingThreads(_ device: AndroidDevice, profileIDs: Set<String>, mode: ROMProfileRotation.Mode = .restWindows,
-                            resetHealth: Bool = true, turns: ROMProfileRotation.TurnLength = .byProfiles) {
+                            resetHealth: Bool = true, turns: ROMProfileRotation.TurnLength = .standard) {
         guard romCanMutate(device), romDevices.contains(device.id), !romNeedsReconcile.contains(device.id),
               let list = romProfiles[device.id] else { return }
         let selected = list.profiles.filter { profileIDs.contains($0.id) }
@@ -1501,6 +1581,54 @@ extension DeviceManager {
             }
             romErrors[device.id] = error.localizedDescription
             throw error
+        }
+    }
+}
+
+
+extension DeviceManager {
+    /// Folder holding the ROM Profiles project (installer, APKs and network core); override with PHONE_FARM_ROM_DIR.
+    nonisolated static var romProjectDirectory: URL {
+        if let path = ProcessInfo.processInfo.environment["PHONE_FARM_ROM_DIR"], !path.isEmpty { return URL(fileURLWithPath: path) }
+        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/rom")
+    }
+
+    var romInstallerAvailable: Bool {
+        FileManager.default.fileExists(atPath: Self.romProjectDirectory.appendingPathComponent("tools/install_on_connected_device.py").path)
+    }
+
+    /// Runs the project's own installer for this phone. The installer checks the hardware, Android version and the
+    /// root framework before it changes anything, so a phone that does not qualify is left untouched.
+    func installROMEngine(_ device: AndroidDevice) async {
+        guard device.isReady, romCanMutate(device), !romInstalling.contains(device.id), let adb = ToolPaths.adb() else { return }
+        let script = Self.romProjectDirectory.appendingPathComponent("tools/install_on_connected_device.py")
+        guard FileManager.default.fileExists(atPath: script.path) else {
+            romErrors[device.id] = "Không thấy bộ cài ROM Profiles tại \(script.path). Đặt thư mục dự án ở Documents/rom hoặc đặt PHONE_FARM_ROM_DIR."
+            return
+        }
+        let pythons = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
+        guard let python = pythons.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
+            romErrors[device.id] = "Cần python3 để chạy bộ cài ROM Profiles."
+            return
+        }
+        romInstalling.insert(device.id)
+        romErrors.removeValue(forKey: device.id)
+        defer { romInstalling.remove(device.id) }
+        var environment = ProcessInfo.processInfo.environment
+        environment["PATH"] = adb.deletingLastPathComponent().path + ":" + (environment["PATH"] ?? "/usr/bin:/bin")
+        do {
+            let command = try RunningCommand(URL(fileURLWithPath: python), arguments: [script.path, "--serial", device.serial], environment: environment)
+            let result = await command.result(timeout: 900, outputLimit: 200_000)
+            if result.status == 0 {
+                romDevices.remove(device.id)
+                await refreshROMProfiles(device)
+            } else {
+                let lines = result.output.split(whereSeparator: \.isNewline).suffix(6).joined(separator: "\n")
+                DiagnosticLog.record("cài ROM Profiles lỗi", reason: "mã thoát \(result.status)", raw: lines, serial: device.serial)
+                romErrors[device.id] = "Chưa cài được ROM Profiles (máy chưa bị thay đổi nếu lỗi ở bước kiểm tra). Cần máy Exynos 9810, Android 10 và đã cài Vector + Magisk.\n" + lines
+            }
+        } catch {
+            romErrors[device.id] = "Không chạy được bộ cài ROM Profiles: \(error.localizedDescription)"
         }
     }
 }

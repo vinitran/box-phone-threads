@@ -8,6 +8,9 @@ enum ThreadsRunContext {
     /// Turn mode: no new comment starts after this time. A round that already started always finishes,
     /// so a profile is never switched while typing or sending.
     @TaskLocal static var turnEnd: Date?
+    /// Turns by comments: the visit hands the phone on after sending this many comments (`turnEnd` still bounds it).
+    /// Its comments are due one gap apart instead of on the window's spread-out plan.
+    @TaskLocal static var turnComments: Int?
 }
 
 @MainActor
@@ -44,13 +47,17 @@ enum ThreadsLoop {
         var ordinaryPerPromotion: ClosedRange<Int>
         var maxComments: Int? = nil
         var maxBrowseSeconds: Int? = nil
+        /// The pause after a comment before the next one, spent browsing in a rotation (its lower end is also the floor).
+        var commentGapSeconds: ClosedRange<Int> = 180...300
 
         nonisolated static let single = Policy(activeSeconds: ThreadsLoop.activeSeconds, restSeconds: ThreadsLoop.cycleRestSeconds,
                                                ordinaryPerPromotion: 1...2)
         /// Profile rotation: 10 comments (5 promotions, each followed by one ordinary reply) and 35 minutes of
-        /// browsing within at most two hours, then two hours of rest.
+        /// browsing within at most two hours, then two hours of rest. About two minutes of browsing between comments,
+        /// so one phone sends more comments in a day when it carries several profiles.
         nonisolated static let rotation = Policy(activeSeconds: 2 * 60 * 60, restSeconds: 2 * 60 * 60,
-                                                 ordinaryPerPromotion: 1...1, maxComments: 10, maxBrowseSeconds: 35 * 60)
+                                                 ordinaryPerPromotion: 1...1, maxComments: 10, maxBrowseSeconds: 35 * 60,
+                                                 commentGapSeconds: 100...150)
 
         /// Both caps set (profile rotation): the browsing budget is shared out evenly between the comments still
         /// to send, so the window does not run out of browsing before its comments.
@@ -270,7 +277,7 @@ enum ThreadsLoop {
         browse: ((Int) async throws -> Void)? = nil,
         event: (Event) -> Void,
         plan suppliedPlan: (() -> [Slot])? = nil,
-        cooldown: () -> Int = { Int.random(in: 180...300) },
+        cooldown: (() -> Int)? = nil,
         browsePass: () -> Int = { Int.random(in: browsePassSeconds) },
         now: () -> Date = Date.init,
         sleep: (Int) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
@@ -278,12 +285,15 @@ enum ThreadsLoop {
         let state = suppliedState ?? State()
         let plan = suppliedPlan ?? { makePlan(policy: policy) }
         let turnEnd = ThreadsRunContext.turnEnd
+        let turnComments = ThreadsRunContext.turnComments
         var sentThisTurn = 0
-        /// The pause before the next comment: at least 3 minutes, randomly up to 5, but under an even spread never
-        /// longer than the next comment's share of browsing (the pause is spent on the feed and would eat the budget).
+        /// The pause before the next comment: within `policy.commentGapSeconds` (3–5 minutes alone, about 2 in a
+        /// rotation), but under an even spread never longer than the next comment's share of browsing (the pause is
+        /// spent on the feed and would eat the budget).
         func gap() -> TimeInterval {
-            var seconds = TimeInterval(max(180, cooldown()))
-            if let share = browseShare(state, policy: policy) { seconds = min(seconds, max(180, share)) }
+            let floor = TimeInterval(policy.commentGapSeconds.lowerBound)
+            var seconds = max(floor, TimeInterval(cooldown?() ?? Int.random(in: policy.commentGapSeconds)))
+            if let share = browseShare(state, policy: policy) { seconds = min(seconds, max(floor, share)) }
             return seconds
         }
         func wait(until: Date) async throws {
@@ -343,8 +353,12 @@ enum ThreadsLoop {
             }
             slots: while state.nextSlot < state.slots.count {
                 if let cap = policy.maxComments, state.counts.total >= cap { throw WindowLimit(reason: "đã đủ \(cap) bình luận") }
+                // Turns by comments: this visit has sent its share; the phone goes to the next profile.
+                if let turnComments, sentThisTurn >= turnComments { throw TurnEnded() }
                 let slot = state.slots[state.nextSlot]
-                let scheduled = dueDate(state, start: start, slot: slot, policy: policy, now: now())
+                // Turns by comments send back to back, one gap apart: the queue, not the plan, spaces the visits.
+                let scheduled = turnComments != nil ? max(state.earliestNext, start)
+                    : dueDate(state, start: start, slot: slot, policy: policy, now: now())
                 guard scheduled < deadline, now() < deadline else { break }
                 if slot.kind == .ordinary {
                     let promotionsLeft = state.slots[(state.nextSlot + 1)...].filter { $0.kind == .promotion }.count

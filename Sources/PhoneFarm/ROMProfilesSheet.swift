@@ -14,6 +14,7 @@ struct ROMProfilesSheet: View {
     @State private var deleteUser = ""
     @State private var rotationMode: ROMProfileRotation.Mode?
     @State private var inputError: String?
+    @State private var confirmInstall = false
 
     private var list: ROMProfileList? { manager.romProfiles[device.id] }
     private var selected: ROMProfile? { list?.profiles.first { $0.id == selectedID } }
@@ -70,8 +71,18 @@ struct ROMProfilesSheet: View {
                     ScrollView { editor.frame(maxWidth: .infinity, alignment: .topLeading) }.frame(height: 370)
                 }
             } else {
-                Text("Cần engine ROM Profiles API v1 trên điện thoại. App tự nhận diện khi kết nối; không thay ROM hoặc xóa user đang có.")
-                    .frame(maxWidth: .infinity, minHeight: 180)
+                VStack(spacing: 12) {
+                    Text("Cần engine ROM Profiles API v1 trên điện thoại. App tự nhận diện khi kết nối; không thay ROM hoặc xóa user đang có.")
+                    HStack {
+                        Button("Cài ROM Profiles", systemImage: "square.and.arrow.down") { confirmInstall = true }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!device.isReady || manager.romInstalling.contains(device.id) || !manager.romInstallerAvailable)
+                        if manager.romInstalling.contains(device.id) { ProgressView().controlSize(.small); Text("Đang cài, có thể mất vài phút…").font(.caption) }
+                    }
+                    if !manager.romInstallerAvailable {
+                        Text("Không thấy bộ cài trong Documents/rom (hoặc PHONE_FARM_ROM_DIR).").font(.caption).foregroundStyle(.orange)
+                    }
+                }.frame(maxWidth: .infinity, minHeight: 180)
             }
             if let error = inputError ?? manager.romErrors[device.id] {
                 Text(error).foregroundStyle(.orange).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
@@ -88,8 +99,14 @@ struct ROMProfilesSheet: View {
             }
         }
         .padding(22).frame(width: 850, height: 730)
-        .interactiveDismissDisabled(busy)
+        .interactiveDismissDisabled(busy || manager.romInstalling.contains(device.id))
         .sheet(item: $rotationMode) { mode in ROMProfileRotationSheet(device: device, manager: manager, fixedMode: mode) }
+        .alert("Cài ROM Profiles lên máy này?", isPresented: $confirmInstall) {
+            Button("Cài") { Task { await manager.installROMEngine(device) } }
+            Button("Huỷ", role: .cancel) {}
+        } message: {
+            Text("App chạy bộ cài trong Documents/rom: kiểm tra phần cứng (Exynos 9810), Android 10 và framework Vector, rồi mới cài engine, sing-box và quyền root cho ROM Profiles. Máy không đủ điều kiện sẽ dừng ở bước kiểm tra mà không bị thay đổi. Không thay ROM, không xoá user đang có.")
+        }
         .alert("Xoá vĩnh viễn profile?", isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }), presenting: deleteTarget) { profile in
             TextField("Nhập số user \(profile.userID) để xác nhận", text: $deleteUser)
             Button("Xoá vĩnh viễn", role: .destructive) {

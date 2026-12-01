@@ -19,7 +19,7 @@ struct AutomaticLaunchRequest: Equatable {
     }
     struct Invalid: LocalizedError {
         var errorDescription: String? {
-            "Dùng --run-profiles SERIAL USER_A USER_B [USER_C …] (theo ca nghỉ), --rotate-profiles auto|PHÚT SERIAL USER_A [USER_B …] (luân phiên theo lượt: auto = 45–60 phút với 1–2 profile, 25–40 với 3–4, 15–25 từ 5; hoặc PHÚT cố định, hoặc ngẫu nhiên trong khoảng như 15-20, 5–60) hoặc --run-two-profiles SERIAL USER_A USER_B; mật khẩu mở app gửi riêng qua stdin."
+            "Dùng --run-profiles SERIAL USER_A USER_B [USER_C …] (theo ca nghỉ), --rotate-profiles auto|PHÚT SERIAL USER_A [USER_B …] (luân phiên theo lượt: auto = 3–4 bình luận mỗi lượt, khung các profile lệch nhau; hoặc PHÚT cố định, hoặc ngẫu nhiên trong khoảng như 15-20, 5–60) hoặc --run-two-profiles SERIAL USER_A USER_B; mật khẩu mở app gửi riêng qua stdin."
         }
     }
     static func parse(_ arguments: [String]) throws -> Self? {
@@ -43,9 +43,9 @@ struct AutomaticLaunchRequest: Equatable {
         return .init(serial: arguments[1], users: users)
     }
 
-    /// "auto" (by how many profiles may run), "15" or "15-20".
+    /// "auto" (3–4 comments per visit, staggered windows), "15" or "15-20".
     static func turnLength(_ text: String) -> ROMProfileRotation.TurnLength? {
-        if text == "auto" { return .byProfiles }
+        if text == "auto" { return .standard }
         return turnMinutes(text).map { .fixed(TimeInterval($0.lowerBound * 60)...TimeInterval($0.upperBound * 60)) }
     }
 
@@ -114,7 +114,7 @@ enum AutomaticLaunch {
                         _ = try ROMProfileRotation.ordered(targets, startingAt: list.active?.id, minimum: request.turns == nil ? 2 : 1)
                         manager.runRotatingThreads(device, profileIDs: Set(targets.map(\.id)),
                                                   mode: request.turns == nil ? .restWindows : .turns, resetHealth: false,
-                                                  turns: request.turns ?? .byProfiles)
+                                                  turns: request.turns ?? .standard)
                         started = manager.runningThreads.contains(device.id)
                         break
                     }

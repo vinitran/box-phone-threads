@@ -8,6 +8,19 @@ enum ROMProfileRotation {
         case fixed(ClosedRange<TimeInterval>)
         /// By how many profiles may run right now: fewer profiles, longer turns and fewer switches.
         case byProfiles
+        /// By comments (`--rotate-profiles auto`): every visit sends this many comments (drawn per visit), about two
+        /// minutes of browsing apart, then hands the phone on; `ROMProfileRotation.visitCapSeconds` bounds a visit.
+        /// New windows start staggered over the cycle and a profile waits `revisitSeconds` between its own visits,
+        /// so the phone keeps working as profiles are added.
+        case byComments(ClosedRange<Int>)
+
+        nonisolated static let standard = TurnLength.byComments(ROMProfileRotation.commentsPerVisit)
+
+        /// Comments per visit for `.byComments`, nil for turns measured in minutes.
+        var comments: ClosedRange<Int>? {
+            if case .byComments(let range) = self { return range }
+            return nil
+        }
 
         /// Profiles that may run now (not resting, locked or off) → minutes per turn.
         nonisolated static let byProfileCount: [(profiles: ClosedRange<Int>, minutes: ClosedRange<Int>)] = [
@@ -17,6 +30,7 @@ enum ROMProfileRotation {
         func range(profiles: Int) -> ClosedRange<TimeInterval> {
             switch self {
             case .fixed(let range): return range
+            case .byComments: return ROMProfileRotation.visitCapSeconds...ROMProfileRotation.visitCapSeconds
             case .byProfiles:
                 let minutes = Self.byProfileCount.first { $0.profiles.contains(max(1, profiles)) }!.minutes
                 return TimeInterval(minutes.lowerBound * 60)...TimeInterval(minutes.upperBound * 60)
@@ -29,6 +43,9 @@ enum ROMProfileRotation {
                 let low = Int(range.lowerBound / 60), high = Int(range.upperBound / 60)
                 return low == high ? "\(low) phút" : "\(low)–\(high) phút"
             case .byProfiles: return "45–60 phút (1–2 profile), 25–40 phút (3–4), 15–25 phút (từ 5)"
+            case .byComments(let range):
+                let count = range.lowerBound == range.upperBound ? "\(range.lowerBound)" : "\(range.lowerBound)–\(range.upperBound)"
+                return "\(count) bình luận mỗi lượt (tối đa \(Int(ROMProfileRotation.visitCapSeconds / 60)) phút)"
             }
         }
     }
@@ -40,7 +57,18 @@ enum ROMProfileRotation {
     /// window (time left before its deadline and its browsing cap); otherwise that window ends now.
     nonisolated static let worthwhilePerSwitchTime: TimeInterval = 4
     nonisolated static let minutesRange = 5...60
-    nonisolated static let turnLabel = TurnLength.byProfiles.label
+    nonisolated static let turnLabel = TurnLength.standard.label
+    /// `.byComments`: comments per visit, the longest a visit may keep the phone, and the least time between two
+    /// visits of the same profile (when another profile could use the phone meanwhile).
+    nonisolated static let commentsPerVisit = 3...4
+    nonisolated static let visitCapSeconds: TimeInterval = 45 * 60
+    nonisolated static let revisitSeconds: TimeInterval = 30 * 60
+
+    /// `.byComments`: the least time between the starts of two windows on the phone, so `profiles` windows spread
+    /// evenly over one window-plus-rest cycle and their rests do not all fall at the same time.
+    nonisolated static func windowSpacing(policy: ThreadsLoop.Policy, profiles: Int) -> TimeInterval {
+        TimeInterval(policy.activeSeconds + policy.restSeconds) / TimeInterval(max(1, profiles))
+    }
 
     /// The length of the visit starting now: a random length in the range for this many runnable profiles,
     /// never under `turnsPerSwitchTime` × the switch time (capped at the top of the range).
