@@ -1235,7 +1235,22 @@ extension DeviceManager {
             if let proxy = request.proxy, before.profiles.contains(where: {
                 $0.userID != request.userId && $0.proxy?.host?.lowercased() == proxy.host.lowercased() && $0.proxy?.port == proxy.port
             }) { throw ROMError.duplicateProxy }
+            // A phone that works over the cable only has no network of its own to test a proxy with: a new profile
+            // there, or a new proxy for a USB-only profile, is tested and saved through the cable and the bridge.
+            var request = request
+            if var proxy = request.proxy, proxy.transport == "device" {
+                let target = before.profiles.first(where: { $0.userID == request.userId })
+                let onCable = request.operation == "profile.create" ? before.profiles.contains(where: \.usesUSB) : target?.usesUSB == true
+                if onCable {
+                    proxy.transport = "adb-reverse"
+                    request.proxy = proxy
+                }
+            }
             if let proxy = request.proxy {
+                if proxy.transport == "adb-reverse" {
+                    reportActivity(device, progress: DeviceProgress(message: "Đang dựng cầu USB trên máy tính"))
+                    try await USBProxyBridge.ensure(adb: adb, serial: device.serial)
+                }
                 reportActivity(device, progress: DeviceProgress(message: "Đang gọi HTTPS qua proxy · chưa thay đổi profile"))
                 _ = try await client.call(ROMRequest(operation: "proxy.test", proxy: proxy), timeout: 60)
             }
