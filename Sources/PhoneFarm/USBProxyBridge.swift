@@ -107,13 +107,20 @@ enum USBProxyBridge {
             .first { FileManager.default.isExecutableFile(atPath: $0) }.map { URL(fileURLWithPath: $0) }
     }
 
+    /// The bridge script shipped inside the app (the same file as the ROM Profiles project's); a copy in the ROM
+    /// project folder is only a fallback, so the app does not depend on that folder existing on this computer.
+    static func scriptURL(projectDirectory: URL = DeviceManager.romProjectDirectory) -> URL? {
+        if let bundled = AppResources.url("usb_proxy_bridge", ext: "py") { return bundled }
+        let fallback = projectDirectory.appendingPathComponent(script)
+        return FileManager.default.fileExists(atPath: fallback.path) ? fallback : nil
+    }
+
     /// Makes sure this phone's bridge runs and `adb reverse` points the phone at it; returns the bridge's port on this computer.
     @discardableResult
     static func ensure(adb: URL, serial: String, projectDirectory: URL = DeviceManager.romProjectDirectory,
                        directory: URL = supportDirectory, firstPort: Int = firstPort) async throws -> Int {
-        let bridge = projectDirectory.appendingPathComponent(script)
-        guard FileManager.default.fileExists(atPath: bridge.path) else {
-            throw BridgeError("Không thấy \(script) trong \(projectDirectory.path). Đặt thư mục ROM Profiles ở Documents/rom hoặc đặt PHONE_FARM_ROM_DIR.")
+        guard let bridge = scriptURL(projectDirectory: projectDirectory) else {
+            throw BridgeError("Không thấy \(script) trong app (thiếu trong gói cài) lẫn trong \(projectDirectory.path). Cài bản Phone Farm mới nhất.")
         }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var port: Int
