@@ -9,6 +9,8 @@ struct ROMProfile: Decodable, Identifiable, Equatable, Sendable {
     var userID: Int { userId }
     var isDeleting: Bool { state == "deleting" }
     var canRotate: Bool { userID >= 0 && (state == nil || state == "ready") && proxy?.enforced == true }
+    /// The profile's proxy is reached only through the USB cable and the bridge on the computer.
+    var usesUSB: Bool { proxy?.usesUSB == true }
 }
 
 struct ROMProxyStatus: Decodable, Equatable, Sendable {
@@ -19,7 +21,9 @@ struct ROMProxyStatus: Decodable, Equatable, Sendable {
     let transport: String?
     let authenticated: Bool?
     var address: String? { host.flatMap { host in port.map { "\(host):\($0)" } } }
-    var enforced: Bool { type == "http" && routing == "enforced" && transport == "device" }
+    /// "device": the phone connects to the proxy itself. "adb-reverse": only through the USB cable and the computer.
+    var enforced: Bool { type == "http" && routing == "enforced" && (transport == "device" || transport == "adb-reverse") }
+    var usesUSB: Bool { type == "http" && routing == "enforced" && transport == "adb-reverse" }
 }
 
 struct ROMNetworkGuard: Decodable, Equatable, Sendable {
@@ -30,6 +34,8 @@ struct ROMNetworkGuard: Decodable, Equatable, Sendable {
     let tcpDnsRedirect: Bool?
     let protectedUserId: Int?
     let inactiveUserApps: String?
+    /// "proxy" (the phone reaches the proxy), "usb" (loopback only: through the cable) or "sim".
+    var mode: String? = nil
     func protects(_ user: Int) -> Bool {
         required == true && engineRunning == true && ipv4Guard == true && ipv6Guard == true
             && tcpDnsRedirect == true && protectedUserId == user && inactiveUserApps == "blocked"
@@ -53,7 +59,8 @@ struct ROMProxyConfiguration: Encodable, Sendable {
     let username: String
     let password: String
     let exclusions: [String] = []
-    let transport = "device"
+    /// "adb-reverse" keeps a USB-only profile USB-only when its proxy is replaced.
+    var transport = "device"
     let routing = "enforced"
     /// IPv4 of the proxy, looked up here. When the profile in use has a dead proxy the phone has no DNS, so it
     /// could not resolve a new proxy's host name and the test would fail; with the address given it connects directly.
@@ -125,6 +132,8 @@ struct ROMRequest: Encodable, Sendable {
     var expectedProfileId: String? = nil
     var confirmDeletion: Bool? = nil
     var name: String? = nil
+    /// proxy.transport: "adb-reverse" (USB cable and computer only) or "device" (the phone's own network).
+    var transport: String? = nil
 }
 
 struct ROMReply: Sendable {
@@ -181,6 +190,11 @@ struct ROMProfilesClient: Sendable {
             throw ROMError.failed
         }
         throw ROMError.busy
+    }
+    /// Moves the profile's saved proxy between the phone's own network and the USB cable. The bridge on the computer
+    /// has to be running first for "adb-reverse": the engine tries the proxy through it before it changes anything.
+    func setTransport(user: Int, usb: Bool) async throws {
+        _ = try await call(ROMRequest(operation: "proxy.transport", userId: user, transport: usb ? "adb-reverse" : "device"), timeout: 150)
     }
     func list() async throws -> ROMProfileList {
         let list = try await call(ROMRequest(operation: "profile.list"), timeout: 20).decode(ROMProfileList.self)

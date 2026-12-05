@@ -36,7 +36,7 @@ const ui = {
   runChoices: $('#runChoices'), runPassword: $('#runPassword'), runPasswordField: $('#runPasswordField'),
   runError: $('#runError'), runSubmit: $('#runSubmit'),
   profileSelect: $('#profileSelect'), switchProfile: $('#switchProfile'), deleteProfile: $('#deleteProfile'),
-  newProfile: $('#newProfile'), profileNote: $('#profileNote'), changeProxy: $('#changeProxy'),
+  newProfile: $('#newProfile'), profileNote: $('#profileNote'), changeProxy: $('#changeProxy'), usbMode: $('#usbMode'),
   proxyDialog: $('#proxyDialog'), proxyForm: $('#proxyForm'), proxyError: $('#proxyError'), proxyTarget: $('#proxyTarget'),
   createDialog: $('#createDialog'), createForm: $('#createForm'), createError: $('#createError'),
 };
@@ -837,6 +837,10 @@ function renderProfiles() {
   ui.deleteProfile.title = !chosen ? '' : chosen.userId === 0 ? 'Không xoá được máy gốc' : isActive ? 'Chuyển sang profile khác trước khi xoá' : '';
   ui.newProfile.disabled = busy || runActive || !data?.ok || data.profiles.length >= data.maxProfiles;
   ui.changeProxy.disabled = busy || runActive || !chosen || chosen.state === 'deleting';
+  ui.usbMode.disabled = busy || runActive || !chosen || chosen.userId === 0 || chosen.state === 'deleting';
+  ui.usbMode.textContent = chosen?.usb ? 'Tắt chế độ chỉ qua cáp USB' : 'Chỉ qua cáp USB';
+  ui.usbMode.title = runActive ? 'Dừng vòng tự động trước' : chosen?.userId === 0 ? 'Máy gốc không có chế độ này'
+    : chosen?.usb ? 'Profile này chỉ ra mạng qua cáp USB và máy tính; rút cáp là mất mạng' : 'Bắt buộc mọi mạng của profile đi qua cáp USB và máy tính';
   ui.changeProxy.title = runActive ? 'Dừng vòng tự động trước' : chosen ? `Gán proxy mới cho user ${chosen.userId}` : '';
   if (ui.avatarButton) {
     ui.avatarButton.disabled = busy || runActive;
@@ -913,6 +917,21 @@ ui.switchProfile.addEventListener('click', async () => {
   const response = await postJSON('/api/profiles/switch', { serial: state.selected, user });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) alert(body.error || 'Không chuyển được profile.');
+  refresh();
+});
+ui.usbMode.addEventListener('click', async () => {
+  const user = Number(ui.profileSelect.value);
+  const chosen = state.profiles?.ok ? state.profiles.profiles.find(profile => profile.userId === user) : null;
+  if (!chosen) return;
+  const enable = !chosen.usb;
+  const question = enable
+    ? `Bắt buộc user ${user} chỉ ra mạng qua cáp USB và máy tính này?\nRút cáp hoặc tắt máy tính là điện thoại mất mạng (Wi-Fi/SIM vẫn phải bật để phân giải tên miền).`
+    : `Tắt chế độ chỉ qua cáp USB cho user ${user}? Điện thoại sẽ tự nối proxy của profile.`;
+  if (!confirm(question)) return;
+  ui.usbMode.disabled = true;
+  const response = await postJSON('/api/profiles/usb', { serial: state.selected, user, enabled: enable });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) alert(body.error || 'Không đổi được chế độ USB.');
   refresh();
 });
 ui.deleteProfile.addEventListener('click', async () => {

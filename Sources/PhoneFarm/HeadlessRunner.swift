@@ -18,6 +18,7 @@ enum HeadlessRunner {
           echo "host:port:user:pass" | PhoneFarm --rom-create SERIAL [TÊN] [NHÃN]   (tạo profile mới với proxy riêng)
           PhoneFarm --rom-delete SERIAL USER PROFILE_ID   (xoá vĩnh viễn profile; PROFILE_ID lấy từ --rom-profiles để xác nhận)
           echo "host:port:user:pass" | PhoneFarm --rom-set-proxy SERIAL USER   (gán proxy mới cho profile, gọi thử HTTPS trước khi lưu)
+          PhoneFarm --rom-usb SERIAL USER on|off   (on: profile chỉ ra mạng qua cáp USB và máy tính, rút cáp là mất mạng; off: điện thoại tự nối proxy)
           echo "<mật khẩu mở app>" | PhoneFarm --update-profile SERIAL   (AI viết bio + ảnh đại diện ngẫu nhiên cho profile đang dùng)
         Trạng thái ghi tại: \(AutomaticLaunch.statusURL.path)
 
@@ -98,7 +99,7 @@ enum HeadlessRunner {
                     "guarded": list.networkGuard?.protects(list.activeUser) == true,
                     "profiles": list.profiles.map { profile -> [String: Any] in
                         ["userId": profile.userId, "id": profile.id, "name": profile.name, "state": profile.state ?? "ready",
-                         "proxy": profile.proxy?.address ?? "", "enforced": profile.proxy?.enforced == true]
+                         "proxy": profile.proxy?.address ?? "", "enforced": profile.proxy?.enforced == true, "usb": profile.usesUSB]
                     },
                 ])
                 code = 0
@@ -117,6 +118,8 @@ enum HeadlessRunner {
         case delete(user: Int, profileID: String)
         /// The Mac sheet's "Thay proxy của profile đã chọn": a new proxy for an existing profile.
         case setProxy(user: Int)
+        /// USB-only: the profile's proxy is reached through the cable and this computer (on), or by the phone itself (off).
+        case usb(user: Int, enabled: Bool)
     }
 
     /// `--rom-switch SERIAL USER`, `--rom-create SERIAL [NAME] [LABEL]` or `--rom-set-proxy SERIAL USER` with the
@@ -176,6 +179,15 @@ enum HeadlessRunner {
                         throw ThreadsAutomation.BrowseError(errorDescription: "Máy không có profile user \(user).")
                     }
                     request = ROMRequest(operation: "proxy.set", userId: user, proxy: proxy)
+                case .usb(let user, let enabled):
+                    guard let target = manager.romProfiles[device.id]?.profiles.first(where: { $0.userID == user && !$0.isDeleting }),
+                          target.proxy?.type == "http" else {
+                        throw ThreadsAutomation.BrowseError(errorDescription: "Profile user \(user) không có proxy HTTP để chuyển sang USB.")
+                    }
+                    guard manager.romProfiles[device.id]?.capabilities?.contains("network.usb") == true else {
+                        throw ThreadsAutomation.BrowseError(errorDescription: "Engine trên điện thoại chưa hỗ trợ chế độ USB (cần 1.6.0 trở lên). Cài lại engine rồi thử lại.")
+                    }
+                    request = ROMRequest(operation: "proxy.transport", userId: user, transport: enabled ? "adb-reverse" : "device")
                 }
                 // Checked from this computer first: no switch to the profile and no dependence on the phone's network.
                 if let proxy, request.proxy != nil { try await ProxyReachability.check(proxy) }
@@ -189,6 +201,13 @@ enum HeadlessRunner {
                         throw ThreadsAutomation.BrowseError(errorDescription: manager.romErrors[device.id] ?? "Engine chưa lưu proxy mới cho user \(user).")
                     }
                     result["message"] = "Đã lưu proxy mới cho user \(user): \(target.proxy?.address ?? "")"
+                }
+                if case .usb(let user, let enabled) = change {
+                    guard let target = manager.romProfiles[device.id]?.profiles.first(where: { $0.userID == user }), target.usesUSB == enabled else {
+                        throw ThreadsAutomation.BrowseError(errorDescription: manager.romErrors[device.id] ?? "Engine chưa đổi đường mạng của user \(user).")
+                    }
+                    result["usb"] = enabled
+                    result["message"] = enabled ? "User \(user) chỉ ra mạng qua cáp USB và máy tính." : "User \(user) tự nối proxy qua mạng của điện thoại."
                 }
                 printJSON(result)
                 code = 0

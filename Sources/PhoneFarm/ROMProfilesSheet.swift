@@ -170,6 +170,20 @@ struct ROMProfilesSheet: View {
                     if selected.proxy?.enforced != true {
                         Text("Gắn proxy riêng ở dưới trước khi chuyển sang profile này.").font(.caption).foregroundStyle(.orange)
                     }
+                    if selected.proxy?.type == "http" {
+                        Toggle("Chỉ ra mạng qua cáp USB và máy tính", isOn: Binding(
+                            get: { selected.usesUSB },
+                            set: { on in execute(ROMRequest(operation: "proxy.transport", userId: selected.userID, transport: on ? "adb-reverse" : "device")) }))
+                            .disabled(!canMutate || list?.capabilities?.contains("network.usb") != true)
+                        if list?.capabilities?.contains("network.usb") != true {
+                            Text("Cần engine 1.6.0 trở lên để dùng chế độ USB.").font(.caption).foregroundStyle(.orange)
+                        } else {
+                            Text(selected.usesUSB
+                                 ? "Mọi kết nối của profile này đi qua cáp USB, máy tính rồi proxy; rút cáp hoặc tắt máy tính là điện thoại mất mạng. Cần để Wi-Fi hoặc dữ liệu di động bật chỉ để Android phân giải tên miền, mọi gói tin khác bị chặn."
+                                 : "Bật để điện thoại không tự nối proxy: mạng chỉ đi qua cáp USB và máy tính, rút cáp là mất mạng.")
+                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                     Divider()
                 }
                 Text(creating ? "Proxy HTTP riêng · bắt buộc" : "Thay proxy của profile đã chọn").fontWeight(.medium)

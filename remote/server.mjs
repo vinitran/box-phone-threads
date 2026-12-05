@@ -1223,6 +1223,17 @@ const server = http.createServer(async (req, res) => {
         const result = startRomJob(serial, 'proxy', `Đổi proxy user ${user}`, ['--rom-set-proxy', serial, String(user)], proxy + '\n');
         return json(res, result.status, result.body);
       }
+      if (url.pathname === '/api/profiles/usb') {
+        // Only through the USB cable and this computer: the phone's firewall rejects every packet that does not take the cable.
+        const user = Number(body.user);
+        if (!Number.isInteger(user) || user <= 0) return json(res, 400, { error: 'User không hợp lệ.' });
+        if (typeof body.enabled !== 'boolean') return json(res, 400, { error: 'Thiếu trạng thái bật/tắt.' });
+        const listed = profileCache.get(serial)?.data;
+        if (listed?.ok && !listed.profiles.some(profile => profile.userId === user)) return json(res, 400, { error: `Máy không có profile user ${user}.` });
+        const result = startRomJob(serial, 'usb', `${body.enabled ? 'Bật' : 'Tắt'} chế độ chỉ qua cáp USB cho user ${user}`,
+          ['--rom-usb', serial, String(user), body.enabled ? 'on' : 'off'], '');
+        return json(res, result.status, result.body);
+      }
       if (url.pathname === '/api/profiles/create') {
         const proxy = String(body.proxy || '').split(/\r?\n/)[0].trim();
         const name = String(body.name || '').trim().slice(0, 40);

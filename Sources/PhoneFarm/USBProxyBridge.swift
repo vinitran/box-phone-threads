@@ -1,0 +1,165 @@
+import Foundation
+
+/// The computer's side of a profile that may only use the USB cable. The phone reaches its proxy through
+/// `adb reverse` to a loopback bridge on this computer (usb_proxy_bridge.py from the ROM Profiles project), which
+/// connects onward to the proxy. Without the cable, or without this bridge, the phone has no way out: the engine's
+/// firewall rejects everything except loopback. Each phone gets its own bridge port. The bridge runs on its own
+/// (detached from this app and from the terminal that started it), so a one-off command or closing the app does not
+/// cut the phone off; it keeps `adb reverse` in place by itself when the phone is plugged in again.
+enum USBProxyBridge {
+    struct BridgeError: LocalizedError {
+        let errorDescription: String?
+        init(_ message: String) { errorDescription = message }
+    }
+
+    /// The phone always reaches the bridge at its own 127.0.0.1:19081 (fixed in the engine).
+    static let phonePort = 19_081
+    /// This computer's ports for the bridges, one per phone, from here upwards.
+    static let firstPort = 19_200
+    static let script = "usb_proxy_bridge.py"
+
+    struct State: Codable, Equatable {
+        let serial: String
+        let pid: Int32
+        let port: Int
+    }
+
+    // MARK: Pure parts
+
+    static func arguments(script: URL, serial: String, port: Int) -> [String] {
+        [script.path, "--serial", serial, "--port", String(port), "--detach"]
+    }
+
+    /// The first port from `first` that no other phone's bridge holds and nothing else listens on.
+    static func choosePort(taken: Set<Int>, first: Int = firstPort, isFree: (Int) -> Bool) -> Int? {
+        for port in first..<(first + 200) where !taken.contains(port) && isFree(port) { return port }
+        return nil
+    }
+
+    /// `adb reverse --list` lines look like "UsbFfs tcp:19081 tcp:19200".
+    static func reverseIsSet(_ list: String, port: Int) -> Bool {
+        list.split(whereSeparator: \.isNewline).contains { line in
+            let parts = line.split(separator: " ")
+            return parts.count >= 3 && parts[parts.count - 2] == "tcp:\(phonePort)" && parts[parts.count - 1] == "tcp:\(port)"
+        }
+    }
+
+    static func stateFile(serial: String, directory: URL = supportDirectory) -> URL {
+        let safe = String(serial.map { $0.isLetter || $0.isNumber ? $0 : "_" })
+        return directory.appendingPathComponent("usb-bridge-\(safe).json")
+    }
+
+    // MARK: Files
+
+    static var supportDirectory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Phone Farm")
+    }
+
+    static func readState(serial: String, directory: URL = supportDirectory) -> State? {
+        guard let data = try? Data(contentsOf: stateFile(serial: serial, directory: directory)),
+              let state = try? JSONDecoder().decode(State.self, from: data), state.serial == serial else { return nil }
+        return state
+    }
+
+    private static func otherPorts(excluding serial: String, directory: URL = supportDirectory) -> Set<Int> {
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        var ports = Set<Int>()
+        for name in files where name.hasPrefix("usb-bridge-") && name.hasSuffix(".json") {
+            if let data = try? Data(contentsOf: directory.appendingPathComponent(name)),
+               let state = try? JSONDecoder().decode(State.self, from: data), state.serial != serial { ports.insert(state.port) }
+        }
+        return ports
+    }
+
+    // MARK: Process and sockets
+
+    /// A bridge of this app still running under that pid (not a reused pid of something else).
+    static func isOurBridge(pid: Int32) async -> Bool {
+        guard pid > 1, kill(pid, 0) == 0,
+              let command = try? RunningCommand(URL(fileURLWithPath: "/bin/ps"), arguments: ["-p", String(pid), "-o", "command="]) else { return false }
+        let result = await command.result(timeout: 5)
+        return result.status == 0 && String(decoding: result.data, as: UTF8.self).contains(script)
+    }
+
+    /// True when something accepts connections on this computer's loopback port.
+    static func isListening(port: Int) -> Bool {
+        #if os(Linux)
+        let descriptor = socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
+        #else
+        let descriptor = socket(AF_INET, SOCK_STREAM, 0)
+        #endif
+        guard descriptor >= 0 else { return false }
+        defer { close(descriptor) }
+        var address = sockaddr_in()
+        #if !os(Linux)
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        #endif
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = UInt16(port).bigEndian
+        address.sin_addr = in_addr(s_addr: UInt32(0x7f00_0001).bigEndian)
+        return withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } == 0
+        }
+    }
+
+    static func python() -> URL? {
+        ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
+            .first { FileManager.default.isExecutableFile(atPath: $0) }.map { URL(fileURLWithPath: $0) }
+    }
+
+    /// Makes sure this phone's bridge runs and `adb reverse` points the phone at it; returns the bridge's port on this computer.
+    @discardableResult
+    static func ensure(adb: URL, serial: String, projectDirectory: URL = DeviceManager.romProjectDirectory,
+                       directory: URL = supportDirectory, firstPort: Int = firstPort) async throws -> Int {
+        let bridge = projectDirectory.appendingPathComponent(script)
+        guard FileManager.default.fileExists(atPath: bridge.path) else {
+            throw BridgeError("Không thấy \(script) trong \(projectDirectory.path). Đặt thư mục ROM Profiles ở Documents/rom hoặc đặt PHONE_FARM_ROM_DIR.")
+        }
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var port: Int
+        if let state = readState(serial: serial, directory: directory), isListening(port: state.port), await isOurBridge(pid: state.pid) {
+            port = state.port
+        } else {
+            guard let python = python() else { throw BridgeError("Cần python3 để chạy cầu USB.") }
+            guard let free = choosePort(taken: otherPorts(excluding: serial, directory: directory), first: firstPort, isFree: { !isListening(port: $0) }) else {
+                throw BridgeError("Không còn cổng trống để chạy cầu USB.")
+            }
+            port = free
+            let log = directory.appendingPathComponent("usb-bridge.log")
+            if let size = (try? FileManager.default.attributesOfItem(atPath: log.path))?[.size] as? Int, size > 1_000_000 { try? FileManager.default.removeItem(at: log) }
+            if !FileManager.default.fileExists(atPath: log.path) { FileManager.default.createFile(atPath: log.path, contents: nil) }
+            let process = Process()
+            process.executableURL = python
+            process.arguments = arguments(script: bridge, serial: serial, port: port)
+            var environment = ProcessInfo.processInfo.environment
+            environment["PATH"] = adb.deletingLastPathComponent().path + ":" + (environment["PATH"] ?? "/usr/bin:/bin")
+            process.environment = environment
+            process.standardInput = FileHandle.nullDevice
+            if let handle = try? FileHandle(forWritingTo: log) { _ = try? handle.seekToEnd(); process.standardOutput = handle; process.standardError = handle }
+            do { try process.run() } catch { throw BridgeError("Không chạy được cầu USB: \(error.localizedDescription)") }
+            for _ in 0..<50 where !isListening(port: port) { try await Task.sleep(for: .milliseconds(100)) }
+            guard isListening(port: port) else {
+                process.terminate()
+                throw BridgeError("Cầu USB không khởi động được. Xem \(log.path).")
+            }
+            let state = State(serial: serial, pid: process.processIdentifier, port: port)
+            try? JSONEncoder().encode(state).write(to: stateFile(serial: serial, directory: directory), options: .atomic)
+        }
+        try await pointPhoneAtBridge(adb: adb, serial: serial, port: port)
+        return port
+    }
+
+    /// `adb reverse tcp:19081 tcp:PORT`, replacing a mapping left by another port; checked by reading it back.
+    static func pointPhoneAtBridge(adb: URL, serial: String, port: Int) async throws {
+        func adbRun(_ arguments: [String]) async -> CommandResult? {
+            guard let command = try? RunningCommand(adb, arguments: ["-s", serial] + arguments) else { return nil }
+            return await command.result(timeout: 15)
+        }
+        if let list = await adbRun(["reverse", "--list"]), reverseIsSet(String(decoding: list.data, as: UTF8.self), port: port) { return }
+        _ = await adbRun(["reverse", "--remove", "tcp:\(phonePort)"])
+        _ = await adbRun(["reverse", "tcp:\(phonePort)", "tcp:\(port)"])
+        guard let list = await adbRun(["reverse", "--list"]), reverseIsSet(String(decoding: list.data, as: UTF8.self), port: port) else {
+            throw BridgeError("Chưa nối được cổng USB tới điện thoại \(serial) (adb reverse). Kiểm tra cáp và ADB.")
+        }
+    }
+}

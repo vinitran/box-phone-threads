@@ -63,6 +63,13 @@ enum PhoneFarmEntryPoint {
             }
             HeadlessRunner.changeROMProfile(serial: arguments[1], change: .setProxy(user: user))
         }
+        if arguments.first == "--rom-usb" {
+            guard arguments.count == 4, let user = Int(arguments[2]), user >= 0, ["on", "off"].contains(arguments[3]) else {
+                FileHandle.standardError.write(Data("Dùng: PhoneFarm --rom-usb SERIAL USER on|off\n".utf8))
+                exit(2)
+            }
+            HeadlessRunner.changeROMProfile(serial: arguments[1], change: .usb(user: user, enabled: arguments[3] == "on"))
+        }
         if arguments.first == "--rom-delete" {
             guard arguments.count == 4, let user = Int(arguments[2]), user > 0, !arguments[3].isEmpty else {
                 FileHandle.standardError.write(Data("Dùng: PhoneFarm --rom-delete SERIAL USER PROFILE_ID\n".utf8))

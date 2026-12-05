@@ -801,14 +801,21 @@ final class DeviceManager: ObservableObject {
             RunLog.info("[net] user \(user) mạng ổn · IP \(ip)")
             return
         }
+        let usb = romProfiles[device.id]?.profiles.first(where: { $0.userID == user })?.usesUSB == true
         for step in 0..<2 {
             try Task.checkCancellation()
-            let action = step == 0 ? "áp lại proxy" : "tắt/bật Wi-Fi rồi áp lại proxy"
+            let action = usb ? (step == 0 ? "dựng lại cầu USB" : "áp lại proxy qua USB")
+                             : (step == 0 ? "áp lại proxy" : "tắt/bật Wi-Fi rồi áp lại proxy")
             RunLog.error("[net] user \(user) không ra được internet qua proxy · \(action)")
             updateThreadsActivity(device, progress: DeviceProgress(message: "Mất mạng qua proxy · đang \(action)"), hasIssue: true)
-            if step == 1 { await Self.restartWifi(adb: adb, serial: device.serial) }
-            do { try await reapplyROMProxy(client: client, adb: adb, serial: device.serial, user: user) }
-            catch { RunLog.error("[net] user \(user) chưa áp lại được proxy: \(error.localizedDescription)") }
+            if usb {
+                do { try await USBProxyBridge.ensure(adb: adb, serial: device.serial) }
+                catch { RunLog.error("[net] user \(user) chưa dựng lại được cầu USB: \(error.localizedDescription)") }
+            } else if step == 1 { await Self.restartWifi(adb: adb, serial: device.serial) }
+            if !usb || step == 1 {
+                do { try await reapplyROMProxy(client: client, adb: adb, serial: device.serial, user: user, usb: usb) }
+                catch { RunLog.error("[net] user \(user) chưa áp lại được proxy: \(error.localizedDescription)") }
+            }
             try await Task.sleep(for: .seconds(5))
             if let ip = await egress() {
                 RunLog.info("[net] user \(user) đã nối lại mạng (\(action)) · IP \(ip)")
@@ -824,15 +831,16 @@ final class DeviceManager: ObservableObject {
     }
 
     /// Applies the profile's saved proxy again (read on the phone, sent back through stdin; never logged).
-    private func reapplyROMProxy(client: ROMProfilesClient, adb: URL, serial: String, user: Int) async throws {
+    private func reapplyROMProxy(client: ROMProfilesClient, adb: URL, serial: String, user: Int, usb: Bool = false) async throws {
         let read = try RunningCommand(adb, arguments: ["-s", serial, "shell", "su", "-c",
                                                        "'cat /data/adb/romprofiles/profiles/user-\(user).json'"])
         let result = await read.result(timeout: 20)
         guard result.status == 0, let object = try? JSONSerialization.jsonObject(with: result.data) as? [String: Any],
               let proxy = object["proxy"] as? [String: Any], let host = proxy["host"] as? String,
               let port = (proxy["port"] as? NSNumber)?.intValue else { throw ROMError.proxyRequired }
-        let config = try ROMProxyConfiguration(host: host, port: String(port), username: proxy["username"] as? String ?? "",
+        var config = try ROMProxyConfiguration(host: host, port: String(port), username: proxy["username"] as? String ?? "",
                                                password: proxy["password"] as? String ?? "")
+        if usb { config.transport = "adb-reverse" }
         _ = try await client.call(ROMRequest(operation: "proxy.set", userId: user, proxy: config), timeout: 120)
     }
 
@@ -1152,6 +1160,7 @@ extension DeviceManager {
         do {
             let client = ROMProfilesClient(adb: adb, serial: device.serial)
             romProfiles[device.id] = try await client.list()
+            if romProfiles[device.id]?.active?.usesUSB == true { try await USBProxyBridge.ensure(adb: adb, serial: device.serial) }
             if romProfiles[device.id]?.capabilities?.contains("profile.reconcile") == true {
                 _ = try await client.call(ROMRequest(operation: "profile.reconcile"), timeout: 90)
                 romProfiles[device.id] = try await client.list()
@@ -1172,6 +1181,8 @@ extension DeviceManager {
         romProfiles[device.id] = list
         guard let active = list.active, active.proxy?.enforced == true,
               list.networkGuard?.protects(active.userID) == true else { throw ROMError.notProtected }
+        // USB-only means the guard lets nothing but loopback out; any other mode would let the phone reach the proxy itself.
+        if active.usesUSB { guard list.networkGuard?.mode == "usb" else { throw ROMError.notProtected } }
         let ip: String
         do {
             let verified = try await client.call(ROMRequest(operation: "network.verify", userId: active.userID), timeout: 90)
@@ -1225,13 +1236,24 @@ extension DeviceManager {
                 _ = try await client.call(ROMRequest(operation: "proxy.test", proxy: proxy), timeout: 60)
             }
             var mutation = request
+            var needsBridge = request.operation == "proxy.transport" && request.transport == "adb-reverse"
             if let target = before.profiles.first(where: { $0.userID == request.userId }) {
+                if request.operation == "proxy.set", target.usesUSB {
+                    // A new proxy for a USB-only profile keeps it USB-only.
+                    mutation.proxy?.transport = "adb-reverse"
+                    needsBridge = true
+                }
+                if ["profile.activate", "profile.restore"].contains(request.operation), target.usesUSB { needsBridge = true }
                 if request.operation == "profile.delete" {
                     guard before.capabilities?.contains("profile.delete") == true, target.userID > 0,
                           target.userID != before.activeUser, !target.isDeleting, request.confirmDeletion == true,
                           request.expectedProfileId == target.id else { throw ROMError.wrongProfile }
                 }
                 if ["profile.activate", "profile.restore"].contains(request.operation) { mutation.expectedProfileId = target.id }
+            }
+            if needsBridge {
+                reportActivity(device, progress: DeviceProgress(message: "Đang dựng cầu USB trên máy tính"))
+                try await USBProxyBridge.ensure(adb: adb, serial: device.serial)
             }
             _ = try await client.call(mutation, timeout: 600)
             romProfiles[device.id] = try await client.list()
@@ -1548,6 +1570,10 @@ extension DeviceManager {
             }
             guard !before.profiles.contains(where: { $0.id != current.id && $0.proxy?.address?.lowercased() == current.proxy?.address?.lowercased() }) else {
                 throw ROMError.duplicateProxy
+            }
+            if current.usesUSB {
+                updateThreadsActivity(device, progress: DeviceProgress(message: "Đang dựng cầu USB trên máy tính"))
+                try await USBProxyBridge.ensure(adb: adb, serial: device.serial)
             }
             if before.active?.id != target.id {
                 _ = try await client.call(ROMRequest(operation: "profile.activate", userId: target.userID, backupCurrent: true,
