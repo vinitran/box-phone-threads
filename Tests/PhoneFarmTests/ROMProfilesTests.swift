@@ -147,6 +147,19 @@ final class ROMProfilesTests: XCTestCase {
         XCTAssertFalse(network.protects(13))
     }
 
+    func testTimedOutAndroidUserCommandHasItsOwnMessage() async throws {
+        let client = ROMProfilesClient { _, _ in
+            CommandResult(status: 1, data: Data(#"{"ok":false,"apiVersion":1,"errorCode":"DEVICE_ERROR","error":"Timed out: am"}"#.utf8))
+        }
+        do {
+            _ = try await client.call(ROMRequest(operation: "profile.activate", userId: 13))
+            XCTFail("Must fail")
+        } catch {
+            XCTAssertEqual(error as? ROMError, .switchTimedOut)
+            XCTAssertNotEqual(error.localizedDescription, ROMError.failed.localizedDescription)
+        }
+    }
+
     func testProxyAuthenticationFailureHasActionableRedactedMessage() async throws {
         let client = ROMProfilesClient { _, _ in
             CommandResult(status: 1, data: Data(#"{"ok":false,"apiVersion":1,"errorCode":"DEVICE_ERROR","error":"Upstream proxy CONNECT status 407 secret-sentinel"}"#.utf8))

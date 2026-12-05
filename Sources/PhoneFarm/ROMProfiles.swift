@@ -102,7 +102,7 @@ struct ROMProxyConfiguration: Encodable, Sendable {
 }
 
 enum ROMError: LocalizedError, Equatable {
-    case unavailable, busy, resultUnknown, invalidResponse, invalidProxy, proxyRequired, proxyTestFailed, duplicateProxy, proxyAuthentication, failed, wrongProfile, notProtected, proxyUnreachable, proxyNotWorking(String)
+    case unavailable, busy, resultUnknown, invalidResponse, invalidProxy, proxyRequired, proxyTestFailed, duplicateProxy, proxyAuthentication, failed, switchTimedOut, wrongProfile, notProtected, proxyUnreachable, proxyNotWorking(String)
     var errorDescription: String? {
         switch self {
         case .unavailable: return "Chưa kết nối được ROM Profiles API v1. Kiểm tra root và engine trên điện thoại."
@@ -115,6 +115,7 @@ enum ROMError: LocalizedError, Equatable {
         case .duplicateProxy: return "Host:cổng proxy này đã thuộc profile khác. Hãy dùng một proxy riêng cho profile này."
         case .proxyAuthentication: return "Proxy từ chối xác thực (HTTP 407). Kiểm tra lại username/mật khẩu hoặc thay proxy cho profile này."
         case .failed: return "Engine không hoàn tất thao tác. Kiểm tra trạng thái trên điện thoại rồi làm mới."
+        case .switchTimedOut: return "Điện thoại không chuyển hoặc dừng được người dùng Android kịp thời, nên engine đã lùi về profile cũ. Profile đã tạo vẫn còn. Làm mới rồi chọn lại profile; nếu vẫn lỗi, cài lại engine ROM Profiles bản mới nhất lên điện thoại."
         case .wrongProfile: return "Profile trên điện thoại đã thay đổi. Tác vụ đã dừng để tránh dùng nhầm tài khoản."
         case .notProtected: return "Chưa xác minh được proxy và chặn mạng giữa các profile. Thao tác Threads đang khóa."
         case .proxyNotWorking(let reason): return "Proxy này không dùng được: \(reason). Chưa lưu gì cho profile; kiểm tra lại proxy rồi thử lại."
@@ -187,6 +188,8 @@ struct ROMProfilesClient: Sendable {
             if envelope.errorCode == "PROXY_REQUIRED" { throw ROMError.proxyRequired }
             if envelope.errorCode == "PROXY_TEST_FAILED" { throw ROMError.proxyTestFailed }
             if envelope.errorCode == "DUPLICATE_PROXY" { throw ROMError.duplicateProxy }
+            // The engine ran an Android `am` command (switch or stop a user) that never finished and rolled back.
+            if envelope.error?.hasPrefix("Timed out: am") == true { throw ROMError.switchTimedOut }
             throw ROMError.failed
         }
         throw ROMError.busy
