@@ -1183,6 +1183,10 @@ extension DeviceManager {
               list.networkGuard?.protects(active.userID) == true else { throw ROMError.notProtected }
         // USB-only means the guard lets nothing but loopback out; any other mode would let the phone reach the proxy itself.
         if active.usesUSB { guard list.networkGuard?.mode == "usb" else { throw ROMError.notProtected } }
+        if active.usesUSB, let adb = ToolPaths.adb() {
+            // Apps need a connected network to open any socket; the cable provides one that carries nothing.
+            try await USBProxyBridge.ensureNetwork(adb: adb, serial: device.serial, user: active.userID)
+        }
         let ip: String
         do {
             let verified = try await client.call(ROMRequest(operation: "network.verify", userId: active.userID), timeout: 90)

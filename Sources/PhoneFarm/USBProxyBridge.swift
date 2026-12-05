@@ -149,6 +149,49 @@ enum USBProxyBridge {
         return port
     }
 
+    // MARK: A network for Android, carried by nothing
+
+    /// Android needs some connected network before an app may open a socket at all: with no Wi-Fi and no SIM data
+    /// every connection fails with "unreachable" before the firewall's redirect to the proxy can happen. The
+    /// gnirehtet VPN app gives the profile's user such a network over the cable. No relay is started for it: the
+    /// VPN has nowhere to send packets, and the engine's firewall already redirects each TCP connection and DNS
+    /// query to the loopback proxy and rejects the rest, so this network carries nothing and cannot be a way around the proxy.
+    static func ensureNetwork(adb: URL, serial: String, user: Int, apk: URL? = USBTether.Tools.bundled?.apk) async throws {
+        if await USBTether.isConnected(adb: adb, serial: serial) { return }
+        guard let apk else { throw BridgeError("Bản Phone Farm này thiếu gnirehtet.apk. Hãy cập nhật app.") }
+        func adbRun(_ arguments: [String], timeout: TimeInterval = 30) async -> CommandResult? {
+            guard let command = try? RunningCommand(adb, arguments: ["-s", serial] + arguments) else { return nil }
+            return await command.result(timeout: timeout)
+        }
+        let package = USBTether.package
+        let listed = await adbRun(["shell", "pm", "list", "packages", "--user", String(user), package])
+        let installedForUser = listed.map { String(decoding: $0.data, as: UTF8.self).contains("package:" + package) } ?? false
+        let installedCode = await USBTether.installedVersionCode(serial: serial, adb: adb)
+        if !installedForUser || installedCode < USBTether.apkVersionCode {
+            var install = await adbRun(["install", "--user", String(user), "-r", apk.path], timeout: 120)
+            if install?.status != 0, install?.diagnostics.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") == true {
+                _ = await adbRun(["shell", "pm", "uninstall", package], timeout: 60)
+                install = await adbRun(["install", "--user", String(user), apk.path], timeout: 120)
+            }
+            guard install?.status == 0 else {
+                throw BridgeError("Không cài được app mạng USB lên điện thoại. " + (install?.diagnostics ?? ""))
+            }
+        }
+        // Granting the VPN consent here avoids the "Connection request" dialog.
+        _ = await adbRun(["shell", "appops", "set", "--user", String(user), package, "ACTIVATE_VPN", "allow"], timeout: 10)
+        _ = await adbRun(["shell", "am", "force-stop", package], timeout: 15)
+        let start = await adbRun(["shell", "am", "start", "--user", String(user), "-a", "com.genymobile.gnirehtet.START",
+                                  "-n", USBTether.activity, "--esa", "dnsServers", "8.8.8.8,1.1.1.1"])
+        guard start?.status == 0, start?.output.contains("Error") != true else {
+            throw BridgeError("Không bật được mạng USB trên điện thoại. " + (start?.diagnostics ?? ""))
+        }
+        for _ in 0..<40 {
+            if await USBTether.isConnected(adb: adb, serial: serial) { return }
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        throw BridgeError("Mạng USB trên điện thoại chưa bật. Mở khóa điện thoại và thử lại.")
+    }
+
     /// `adb reverse tcp:19081 tcp:PORT`, replacing a mapping left by another port; checked by reading it back.
     static func pointPhoneAtBridge(adb: URL, serial: String, port: Int) async throws {
         func adbRun(_ arguments: [String]) async -> CommandResult? {

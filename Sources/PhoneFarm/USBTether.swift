@@ -114,7 +114,7 @@ enum USBTether {
 
     /// Phone Farm's build of the gnirehtet client (android/tunnel), installed as `package`.
     static let apkVersionCode = 100
-    private static let activity = package + "/com.genymobile.gnirehtet.GnirehtetActivity"
+    static let activity = package + "/com.genymobile.gnirehtet.GnirehtetActivity"
     private static let stockPackage = "com.genymobile.gnirehtet"
 
     /// Installs or updates the VPN app, removes the stock gnirehtet app and grants the VPN consent.
@@ -141,7 +141,7 @@ enum USBTether {
             .result(timeout: 10)
     }
 
-    private static func installedVersionCode(serial: String, adb: URL) async -> Int {
+    static func installedVersionCode(serial: String, adb: URL) async -> Int {
         guard let command = try? RunningCommand(adb, arguments: ["-s", serial, "shell", "dumpsys", "package", package]) else { return 0 }
         let output = await command.result(timeout: 20, outputLimit: 400_000).output
         guard let range = output.range(of: "versionCode=") else { return 0 }
