@@ -10,20 +10,27 @@ set -euo pipefail
 #   echo "<mật khẩu>" | ADB=/path/to/adb ./PhoneFarm --run-two-profiles SERIAL USER_A USER_B
 
 cd "$(dirname "$0")/.."
-out="$PWD/.build/phone-farm-linux"
+out="${PHONE_FARM_OUT:-$PWD/.build/phone-farm-linux}"
 platform="${PHONE_FARM_LINUX_PLATFORM:-linux/amd64}"
 swift_image="${PHONE_FARM_SWIFT_IMAGE:-swift:6.2-jammy}"
 rust_image="${PHONE_FARM_RUST_IMAGE:-rust:1-bullseye}"
 rm -rf "$out"
 mkdir -p "$out/Resources/gnirehtet"
 
-if [[ "$(uname -s)" == "Linux" ]]; then
+if [[ "$(uname -s)" == "Darwin" && "${PHONE_FARM_NATIVE:-}" == "1" ]]; then
+    # The same window-less core on the Mac itself (scripts/build-headless.sh): no Docker, no SwiftUI.
+    command -v cargo >/dev/null || { printf '%s\n' "Cần Rust (cargo) để build relay gnirehtet: brew install rust" >&2; exit 1; }
+    PHONE_FARM_HEADLESS=1 swift build -c release --scratch-path .build/headless
+    cp "$(PHONE_FARM_HEADLESS=1 swift build -c release --scratch-path .build/headless --show-bin-path)/PhoneFarm" "$out/PhoneFarm"
+    cargo build --release --locked --manifest-path gnirehtet-relay/Cargo.toml
+    cp gnirehtet-relay/target/release/gnirehtet "$out/Resources/gnirehtet/gnirehtet"
+elif [[ "$(uname -s)" == "Linux" ]]; then
     swift build -c release --static-swift-stdlib
     cp "$(swift build -c release --show-bin-path)/PhoneFarm" "$out/PhoneFarm"
     cargo build --release --locked --manifest-path gnirehtet-relay/Cargo.toml
     cp gnirehtet-relay/target/release/gnirehtet "$out/Resources/gnirehtet/gnirehtet"
 else
-    command -v docker >/dev/null || { printf '%s\n' "Cần Docker để build bản Linux trên macOS." >&2; exit 1; }
+    command -v docker >/dev/null || { printf "%s\n" "Cần Docker để build bản Linux trên macOS." >&2; exit 1; }
     # Named volumes keep the Linux build caches out of the Mac's .build and target folders.
     # SwiftPM writes Package.resolved next to Package.swift, so build from a writable copy of the sources.
     # PHONE_FARM_APT_MIRROR (for example http://mirrors.edge.kernel.org/ubuntu) replaces archive.ubuntu.com

@@ -1,4 +1,4 @@
-#if canImport(SwiftUI)
+#if canImport(SwiftUI) && !PHONE_FARM_HEADLESS
 import SwiftUI
 
 /// Shows the password prompt until the encrypted AI key is unlocked, then the device grid.

@@ -1,4 +1,5 @@
 // swift-tools-version: 5.9
+import Foundation
 import PackageDescription
 
 // The macOS app uses CryptoKit and the SDK's SQLite3 module. The headless Linux build gets the same
@@ -13,12 +14,17 @@ let platformTargets: [Target.Dependency] = []
 let systemTargets: [Target] = []
 #endif
 
+// PHONE_FARM_HEADLESS=1 builds the same window-less program on macOS that Linux always builds: no SwiftUI, only the
+// core (ADB, ROM Profiles, USB bridge, Threads runner, CLI) that the web page drives. One core for both systems.
+let headless = ProcessInfo.processInfo.environment["PHONE_FARM_HEADLESS"] == "1"
+let swiftSettings: [SwiftSetting] = headless ? [.define("PHONE_FARM_HEADLESS")] : []
+
 let package = Package(
     name: "PhoneFarm",
     platforms: [.macOS(.v13)],
     dependencies: dependencies,
     targets: systemTargets + [
-        .executableTarget(name: "PhoneFarm", dependencies: platformTargets, linkerSettings: [.linkedLibrary("sqlite3")]),
+        .executableTarget(name: "PhoneFarm", dependencies: platformTargets, swiftSettings: swiftSettings, linkerSettings: [.linkedLibrary("sqlite3")]),
         .testTarget(name: "PhoneFarmTests", dependencies: ["PhoneFarm"])
     ]
 )

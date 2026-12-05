@@ -1,4 +1,4 @@
-#if canImport(SwiftUI)
+#if canImport(SwiftUI) && !PHONE_FARM_HEADLESS
 import SwiftUI
 
 struct ThreadsFeedSheet: View {

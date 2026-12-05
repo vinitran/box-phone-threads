@@ -346,6 +346,7 @@ function profilesBody(serial, data) {
   if (!data?.ok) return { ok: false, error: data?.error || 'Không đọc được danh sách profile.' };
   return {
     ok: true, activeUser: data.activeUser, maxProfiles: data.maxProfiles, guarded: data.guarded,
+    missingApps: data.missingApps || [], appsKnown: data.appsKnown === true,
     profiles: data.profiles.map(profile => ({ ...profile, account: accountLabel(serial, profile.id) })),
   };
 }
@@ -1221,6 +1222,11 @@ const server = http.createServer(async (req, res) => {
         const listed = profileCache.get(serial)?.data;
         if (listed?.ok && !listed.profiles.some(profile => profile.userId === user)) return json(res, 400, { error: `Máy không có profile user ${user}.` });
         const result = startRomJob(serial, 'proxy', `Đổi proxy user ${user}`, ['--rom-set-proxy', serial, String(user)], proxy + '\n');
+        return json(res, result.status, result.body);
+      }
+      if (url.pathname === '/api/profiles/install-apps') {
+        // The Mac card's "Cài Gboard, Threads & Instagram": APKs from the bundles, into the profile in use.
+        const result = startRomJob(serial, 'apps', 'Cài Gboard, Threads & Instagram', ['--install-apps', serial], '');
         return json(res, result.status, result.body);
       }
       if (url.pathname === '/api/profiles/usb') {

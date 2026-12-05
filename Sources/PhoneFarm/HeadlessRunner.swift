@@ -18,6 +18,7 @@ enum HeadlessRunner {
           echo "host:port:user:pass" | PhoneFarm --rom-create SERIAL [TÊN] [NHÃN]   (tạo profile mới với proxy riêng)
           PhoneFarm --rom-delete SERIAL USER PROFILE_ID   (xoá vĩnh viễn profile; PROFILE_ID lấy từ --rom-profiles để xác nhận)
           echo "host:port:user:pass" | PhoneFarm --rom-set-proxy SERIAL USER   (gán proxy mới cho profile, gọi thử HTTPS trước khi lưu)
+          PhoneFarm --install-apps SERIAL   (cài Gboard, Threads, Instagram vào profile đang dùng, đặt Gboard làm bàn phím)
           PhoneFarm --rom-usb SERIAL USER on|off   (on: profile chỉ ra mạng qua cáp USB và máy tính, rút cáp là mất mạng; off: điện thoại tự nối proxy)
           echo "<mật khẩu mở app>" | PhoneFarm --update-profile SERIAL   (AI viết bio + ảnh đại diện ngẫu nhiên cho profile đang dùng)
         Trạng thái ghi tại: \(AutomaticLaunch.statusURL.path)
@@ -94,9 +95,13 @@ enum HeadlessRunner {
             do {
                 guard let adb = ToolPaths.adb() else { throw ROMError.unavailable }
                 let list = try await ROMProfilesClient(adb: adb, serial: serial).list()
+                // Apps every phone needs before Threads can run; nil when the phone's package list cannot be read now.
+                let installed = await AppBundles.installedPackages(adb: adb, serial: serial)
+                let missing = installed.map { packages in AppBundles.apps.filter { !packages.contains($0.package) }.map(\.name) }
                 printJSON([
                     "ok": true, "activeUser": list.activeUser, "maxProfiles": list.maxProfiles,
                     "guarded": list.networkGuard?.protects(list.activeUser) == true,
+                    "missingApps": missing ?? [], "appsKnown": missing != nil,
                     "profiles": list.profiles.map { profile -> [String: Any] in
                         ["userId": profile.userId, "id": profile.id, "name": profile.name, "state": profile.state ?? "ready",
                          "proxy": profile.proxy?.address ?? "", "enforced": profile.proxy?.enforced == true, "usb": profile.usesUSB]
@@ -222,6 +227,54 @@ enum HeadlessRunner {
     }
 
     /// What the engine shows after `change`, as the result line; throws when it did not happen.
+    /// `--install-apps SERIAL`: the Mac card's "Cài Gboard, Threads & Instagram": downloads the APK bundles once,
+    /// installs what the phone lacks into the profile in use, makes Gboard the keyboard. Same checks as the button
+    /// (the profile's proxy verified first). Progress to stderr, the result to stdout as one JSON line.
+    static func installApps(serial: String) -> Never {
+        let manager = DeviceManager()
+        Task { @MainActor in
+            var code: Int32 = 1
+            let progress = echoProgress(manager, serial: serial)
+            do {
+                try refuseDuringRun()
+                var phone: AndroidDevice?
+                for _ in 0..<30 where phone == nil {
+                    await manager.refresh()
+                    if let device = manager.devices.first(where: { $0.serial == serial && $0.isReady }), manager.romCanMutate(device) {
+                        phone = device
+                    } else {
+                        try await Task.sleep(for: .seconds(2))
+                    }
+                }
+                guard let device = phone else {
+                    throw ThreadsAutomation.BrowseError(errorDescription: "Điện thoại \(serial) chưa sẵn sàng qua ADB.")
+                }
+                FileHandle.standardError.write(Data("Đang đọc ROM Profiles và kiểm tra mạng của profile đang dùng…\n".utf8))
+                await manager.refreshROMProfiles(device)
+                guard manager.romProfiles[device.id] != nil, !manager.romNeedsReconcile.contains(device.id) else {
+                    throw ThreadsAutomation.BrowseError(errorDescription: manager.romErrors[device.id] ?? ROMError.unavailable.localizedDescription)
+                }
+                manager.actionError = nil
+                await manager.installBundledApps(device)
+                if let failure = manager.actionError {
+                    throw ThreadsAutomation.BrowseError(errorDescription: failure.details)
+                }
+                let missing = manager.missingApps[device.id]?.map(\.name) ?? []
+                guard missing.isEmpty else {
+                    throw ThreadsAutomation.BrowseError(errorDescription: "Còn thiếu: " + missing.joined(separator: ", "))
+                }
+                printJSON(["ok": true, "message": manager.activities[serial]?.progress.message ?? "Đã cài Gboard, Threads và Instagram."])
+                code = 0
+            } catch {
+                printJSON(["ok": false, "error": error.localizedDescription])
+            }
+            progress.cancel()
+            manager.stopAll()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { exit(code) }
+        }
+        dispatchMain()
+    }
+
     private static func outcome(of change: ROMChange, manager: DeviceManager, device: AndroidDevice) throws -> [String: Any] {
         guard let list = manager.romProfiles[device.id] else { throw ROMError.invalidResponse }
         let error = manager.romErrors[device.id]

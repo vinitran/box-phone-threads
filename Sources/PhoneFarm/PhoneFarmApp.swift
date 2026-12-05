@@ -1,4 +1,4 @@
-#if canImport(SwiftUI)
+#if canImport(SwiftUI) && !PHONE_FARM_HEADLESS
 import SwiftUI
 #else
 import Foundation
@@ -12,7 +12,7 @@ enum PhoneFarmEntryPoint {
         if arguments.first == "--encrypt-threads-key" {
             exit(ThreadsKey.encryptFromTerminal(output: arguments.dropFirst().first))
         }
-        #if !canImport(SwiftUI)
+        #if !canImport(SwiftUI) || PHONE_FARM_HEADLESS
         if arguments.first == "--read-username" {
             guard arguments.count == 2 else {
                 FileHandle.standardError.write(Data("Dùng: PhoneFarm --read-username SERIAL\n".utf8))
@@ -70,6 +70,13 @@ enum PhoneFarmEntryPoint {
             }
             HeadlessRunner.changeROMProfile(serial: arguments[1], change: .usb(user: user, enabled: arguments[3] == "on"))
         }
+        if arguments.first == "--install-apps" {
+            guard arguments.count == 2 else {
+                FileHandle.standardError.write(Data("Dùng: PhoneFarm --install-apps SERIAL\n".utf8))
+                exit(2)
+            }
+            HeadlessRunner.installApps(serial: arguments[1])
+        }
         if arguments.first == "--rom-delete" {
             guard arguments.count == 4, let user = Int(arguments[2]), user > 0, !arguments[3].isEmpty else {
                 FileHandle.standardError.write(Data("Dùng: PhoneFarm --rom-delete SERIAL USER PROFILE_ID\n".utf8))
@@ -87,7 +94,7 @@ enum PhoneFarmEntryPoint {
             FileHandle.standardError.write(Data("Không khởi chạy tự động: tham số hoặc mật khẩu mở app không hợp lệ.\n".utf8))
             exit(1)
         }
-        #if canImport(SwiftUI)
+        #if canImport(SwiftUI) && !PHONE_FARM_HEADLESS
         PhoneFarmApp.main()
         #else
         HeadlessRunner.main()
@@ -95,7 +102,7 @@ enum PhoneFarmEntryPoint {
     }
 }
 
-#if canImport(SwiftUI)
+#if canImport(SwiftUI) && !PHONE_FARM_HEADLESS
 
 struct PhoneFarmApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate

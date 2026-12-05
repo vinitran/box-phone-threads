@@ -36,7 +36,7 @@ const ui = {
   runChoices: $('#runChoices'), runPassword: $('#runPassword'), runPasswordField: $('#runPasswordField'),
   runError: $('#runError'), runSubmit: $('#runSubmit'),
   profileSelect: $('#profileSelect'), switchProfile: $('#switchProfile'), deleteProfile: $('#deleteProfile'),
-  newProfile: $('#newProfile'), profileNote: $('#profileNote'), changeProxy: $('#changeProxy'), usbMode: $('#usbMode'),
+  newProfile: $('#newProfile'), profileNote: $('#profileNote'), changeProxy: $('#changeProxy'), usbMode: $('#usbMode'), installApps: $('#installApps'),
   proxyDialog: $('#proxyDialog'), proxyForm: $('#proxyForm'), proxyError: $('#proxyError'), proxyTarget: $('#proxyTarget'),
   createDialog: $('#createDialog'), createForm: $('#createForm'), createError: $('#createError'),
 };
@@ -837,6 +837,11 @@ function renderProfiles() {
   ui.deleteProfile.title = !chosen ? '' : chosen.userId === 0 ? 'Không xoá được máy gốc' : isActive ? 'Chuyển sang profile khác trước khi xoá' : '';
   ui.newProfile.disabled = busy || runActive || !data?.ok || data.profiles.length >= data.maxProfiles;
   ui.changeProxy.disabled = busy || runActive || !chosen || chosen.state === 'deleting';
+  const missing = data?.ok ? data.missingApps || [] : [];
+  ui.installApps.hidden = !missing.length;
+  ui.installApps.disabled = busy || runActive;
+  ui.installApps.textContent = `Cài ${missing.join(', ')}`;
+  ui.installApps.title = runActive ? 'Dừng vòng tự động trước' : `Máy chưa có: ${missing.join(', ')}`;
   ui.usbMode.disabled = busy || runActive || !chosen || chosen.userId === 0 || chosen.state === 'deleting';
   ui.usbMode.textContent = chosen?.usb ? 'Tắt chế độ chỉ qua cáp USB' : 'Chỉ qua cáp USB';
   ui.usbMode.title = runActive ? 'Dừng vòng tự động trước' : chosen?.userId === 0 ? 'Máy gốc không có chế độ này'
@@ -917,6 +922,15 @@ ui.switchProfile.addEventListener('click', async () => {
   const response = await postJSON('/api/profiles/switch', { serial: state.selected, user });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) alert(body.error || 'Không chuyển được profile.');
+  refresh();
+});
+ui.installApps.addEventListener('click', async () => {
+  const missing = state.profiles?.ok ? state.profiles.missingApps || [] : [];
+  if (!missing.length || !confirm(`Cài ${missing.join(', ')} vào profile đang dùng?\nApp tải gói cài một lần, cài vào máy rồi đặt Gboard làm bàn phím.`)) return;
+  ui.installApps.disabled = true;
+  const response = await postJSON('/api/profiles/install-apps', { serial: state.selected });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) alert(body.error || 'Không cài được app.');
   refresh();
 });
 ui.usbMode.addEventListener('click', async () => {

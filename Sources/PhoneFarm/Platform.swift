@@ -8,7 +8,7 @@ import ImageIO
 /// or the `Resources` folder next to the binary that scripts/build-linux.sh lays out.
 enum AppResources {
     static var directory: URL? {
-        #if os(macOS)
+        #if os(macOS) && !PHONE_FARM_HEADLESS
         return Bundle.main.resourceURL
         #else
         if let path = ProcessInfo.processInfo.environment["PHONE_FARM_RESOURCES"], !path.isEmpty {
@@ -20,7 +20,7 @@ enum AppResources {
     }
 
     static func url(_ name: String, ext: String?, subdirectory: String? = nil) -> URL? {
-        #if os(macOS)
+        #if os(macOS) && !PHONE_FARM_HEADLESS
         return Bundle.main.url(forResource: name, withExtension: ext, subdirectory: subdirectory)
         #else
         guard var url = directory else { return nil }
