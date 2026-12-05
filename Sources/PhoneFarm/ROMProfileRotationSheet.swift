@@ -7,6 +7,8 @@ struct ROMProfileRotationSheet: View {
     let fixedMode: ROMProfileRotation.Mode?
     @Environment(\.dismiss) private var dismiss
     @State private var selected: Set<String> = []
+    /// Once the user ticks or unticks anything, the list read from the phone must not replace their choice.
+    @State private var chosenByUser = false
     @State private var mode: ROMProfileRotation.Mode
 
     init(device: AndroidDevice, manager: DeviceManager, fixedMode: ROMProfileRotation.Mode? = nil) {
@@ -42,6 +44,7 @@ struct ROMProfileRotationSheet: View {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(profiles) { (profile: ROMProfile) in
                         Toggle(isOn: Binding(get: { selected.contains(profile.id) }, set: { enabled in
+                            chosenByUser = true
                             if enabled { selected.insert(profile.id) } else { selected.remove(profile.id) }
                         })) {
                             VStack(alignment: .leading, spacing: 3) {
@@ -73,6 +76,8 @@ struct ROMProfileRotationSheet: View {
         }.padding(22).frame(width: 590)
         .task {
             await manager.refreshROMProfiles(device)
+            // The refresh can take a while; a selection made meanwhile stays as it is.
+            guard !chosenByUser else { return }
             let eligible = profiles.filter(\.canRotate)
             let ordered = (try? ROMProfileRotation.ordered(eligible, startingAt: manager.romProfiles[device.id]?.active?.id)) ?? eligible
             selected = Set(ordered.map(\.id))
