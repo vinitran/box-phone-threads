@@ -16,4 +16,10 @@ final class MediaRegistrationTests: XCTestCase {
         XCTAssertEqual(ThreadsAttachments.parseRegistered("Row: 0 _id=3, _display_name=x.png, width=0, height=10, is_pending=0"), [:])
         XCTAssertEqual(ThreadsAttachments.parseRegistered("No result found."), [:])
     }
+
+    /// A normal broadcast queues behind hundreds of Google Play Services intents on some profiles and times out.
+    func testMediaScanUsesTheForegroundBroadcastQueue() {
+        XCTAssertTrue(ThreadsAttachments.scanCommand.hasPrefix("am broadcast --receiver-foreground "))
+        XCTAssertTrue(ThreadsAttachments.scanCommand.contains("MEDIA_SCANNER_SCAN_FILE"))
+    }
 }

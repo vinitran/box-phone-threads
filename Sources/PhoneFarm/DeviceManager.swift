@@ -674,12 +674,13 @@ final class DeviceManager: ObservableObject {
     }
 
     /// Ends this phone's helper processes first: the typing helper keeps running after its task is
-    /// cancelled and, once Threads is gone, its key taps would land on the home screen.
+    /// cancelled and, once Threads is gone, its key taps would land on the home screen. A helper started through
+    /// `su` (to outlive a USB reset) cannot be killed from the adb shell; removing its file makes it exit by itself.
     @discardableResult
     private func forceStopThreads(_ device: AndroidDevice, expectedUser: Int? = nil) async -> Bool {
         let user = expectedUser.map(String.init) ?? "current"
-        let script = "pkill -f 'app_process /system/bin (KeyboardReader|ThreadsReader)'; "
-            + "am force-stop --user \(user) com.instagram.barcelona"
+        let script = "rm -f /data/local/tmp/phone-farm-*.dex; pkill -f 'app_process /system/bin (KeyboardReader|ThreadsReader)'; "
+            + "sleep 1; am force-stop --user \(user) com.instagram.barcelona"
         guard let adb = ToolPaths.adb(),
               let command = try? RunningCommand(adb, arguments: ["-s", device.serial, "shell", script])
         else { return false }
@@ -1417,6 +1418,27 @@ extension DeviceManager {
         let username = session.flatMap { ThreadsAutomation.handle(fromLabel: romThreadsUsername(serial: device.serial, profileID: $0.profileID)) }
         return try await ThreadsComment.replyToLink(adb: adb, serial: device.serial, link: link, reply: text,
                                                     ownUsername: username, progress: progress)
+    }
+
+    /// One round of the comment flow on the profile in use, the same steps a loop round takes (feed, AI pick,
+    /// typing, the three photos for a promotion, Post), for testing from a terminal.
+    func commentOnce(_ device: AndroidDevice, key: String, kind: ThreadsCommentKind,
+                     progress: @escaping @MainActor @Sendable (DeviceProgress) -> Void) async throws -> ThreadsAutomation.Result {
+        try await checkThreadsReady(device)
+        let adb = try await launchThreads(device)
+        try await ThreadsAttachments.cleanupSubmitted(adb: adb, serial: device.serial)
+        let session = (try? ROMRuntime.shared.session(device.serial)) ?? nil
+        var ownUsername = session.flatMap { ThreadsAutomation.handle(fromLabel: romThreadsUsername(serial: device.serial, profileID: $0.profileID)) }
+        if ownUsername == nil, let session {
+            // The rotating run reads each profile's account first; the link of the new comment is found by it.
+            progress(DeviceProgress(message: "Đang đọc tài khoản Threads của profile"))
+            if let account = try? await ThreadsAutomation.readAccount(adb: adb, serial: device.serial) {
+                try? storage?.saveSetting("rom.username.\(device.serial).\(session.profileID)", value: account.label)
+                ownUsername = ThreadsAutomation.handle(fromLabel: account.label)
+            }
+        }
+        return try await ThreadsAutomation.run(adb: adb, serial: device.serial, key: key, prepareFeed: true, kind: kind,
+                                               deadline: nil, ownUsername: ownUsername, progress: progress)
     }
 
     /// Reads the Threads account signed in on the phone's current profile (Profile tab, then back Home)

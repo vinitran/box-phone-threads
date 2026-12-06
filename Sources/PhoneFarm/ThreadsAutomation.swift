@@ -33,6 +33,8 @@ enum ThreadsAutomation {
         var upload: Upload?
         /// After Post with link capture: "copied" when the new comment's link went to the clipboard.
         var link: String?
+        /// Which post the link was copied from (page, author, age, positions), for the debug log.
+        var linkNote: String?
     }
 
     private struct Upload: Decodable {
@@ -51,8 +53,8 @@ enum ThreadsAutomation {
     private struct ScrollResult: Decodable { let scrolled: Bool }
 
     struct Result {
-        let message: String
-        let hasIssue: Bool
+        var message: String
+        var hasIssue: Bool
         var submitted = false
         var feedReady = false
         /// Post was tapped but Threads did not confirm it, so the round must not be retried.
@@ -81,6 +83,9 @@ enum ThreadsAutomation {
                     progress: @escaping @MainActor @Sendable (DeviceProgress) -> Void) async throws -> Result {
         try ThreadsLoop.checkDeadline(deadline)
         let settings = try PhoneFarmStore.shared.get().threadsSettings().validated(validateImages: kind.photoCount > 0)
+        // The first comment of a profile opens Gboard's settings and relaunches Threads, which can reload the feed.
+        // Done here, before the feed is read, the post the AI picks is still on screen when the reply is written.
+        try await GboardSetup.ensure(adb: adb, serial: serial) { message in progress(DeviceProgress(message: message)) }
         if prepareFeed {
             progress(DeviceProgress(message: "Đang bấm Trang chủ và chờ feed"))
             let refresh: ActionResult = try await read(adb: adb, serial: serial, entry: .threadsRefresh, progress: progress)
@@ -123,13 +128,28 @@ enum ThreadsAutomation {
                 let options = AfterPostOptions(author: ownUsername ?? "", snippet: AfterPostOptions.snippet(interactions.postedText ?? ""))
                 let home: ActionResult = try await read(adb: adb, serial: serial, entry: .threadsHomeAfterPost,
                                                         payload: JSONEncoder().encode(options), progress: progress)
-                if home.link == "copied", let link = await clipboardLink(adb: adb, serial: serial), link != before {
-                    result.link = link
-                    logger.info("Comment link: \(link, privacy: .public)")
-                    do { try PhoneFarmStore.shared.get().setLatestCommentURL(serial: serial, url: link) }
-                    catch { logger.error("Could not save the comment link") }
+                let copied = home.link == "copied" ? await clipboardLink(adb: adb, serial: serial) : nil
+                if let link = copied, link != before {
+                    if let owner = linkAccount(link), let own = ownUsername, owner.lowercased() != own.lowercased() {
+                        // Share on a reply that never uploaded copies the post it answers: not this comment's link.
+                        ROMDebugLog.record(serial, "Threads: link chép được là bài của @\(owner), không phải của @\(own) · không lưu · \(home.linkNote ?? "-")")
+                        result.message += " · Link chép được không phải bình luận của tài khoản này, có thể bình luận chưa đăng lên được."
+                        result.hasIssue = true
+                    } else {
+                        result.link = link
+                        logger.info("Comment link: \(link, privacy: .public)")
+                        ROMDebugLog.record(serial, "Threads: đã chép link bình luận · \(home.linkNote ?? "-")")
+                        do { try PhoneFarmStore.shared.get().setLatestCommentURL(serial: serial, url: link) }
+                        catch { logger.error("Could not save the comment link") }
+                    }
+                } else if home.link == "upload_failed" {
+                    ROMDebugLog.record(serial, "Threads: bình luận hiện \"failed to upload\" (chưa đăng lên được)")
+                    result.message += " · Threads báo bình luận chưa tải lên được (failed to upload)."
+                    result.hasIssue = true
                 } else if let status = home.link, !status.isEmpty {
                     logger.info("Comment link not copied: \(status, privacy: .public)")
+                    ROMDebugLog.record(serial, "Threads: chưa lấy được link bình luận (\(status))" + (ownUsername == nil ? " · chưa biết tên tài khoản" : "")
+                                       + " · \(home.linkNote ?? "-")")
                 }
                 result.postConfirmed = home.upload?.postedSeen ?? false
                 if let upload = home.upload {
@@ -160,6 +180,13 @@ enum ThreadsAutomation {
             let words = text.split(separator: " ").suffix(3).joined(separator: " ")
             return String(words.suffix(24))
         }
+    }
+
+    /// The account a copied link names ("https://www.threads.com/@name/post/…"); nil for a short "/share/…" link,
+    /// which does not say.
+    static func linkAccount(_ link: String) -> String? {
+        guard let url = URL(string: link), let first = url.pathComponents.dropFirst().first, first.hasPrefix("@"), first.count > 1 else { return nil }
+        return String(first.dropFirst())
     }
 
     /// The handle in a stored account label such as "@maitrangg.27 · Mai Trang".
@@ -471,7 +498,8 @@ enum ThreadsAutomation {
             await progress(update.deviceProgress)
         }
         guard output.status == 0, let line = output.output.split(whereSeparator: \.isNewline).last else {
-            throw CocoaError(.fileReadUnknown)
+            // Was "The file couldn't be opened.", which hid an adb session lost with the USB link (exit 255).
+            throw DiagnosticLog.adbFailure("thao tác Threads (\(entry.rawValue))", serial: serial, result: output, timeout: timeout)
         }
         return try JSONDecoder().decode(Result.self, from: Data(line.utf8))
     }

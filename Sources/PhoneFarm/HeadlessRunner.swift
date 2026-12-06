@@ -20,6 +20,7 @@ enum HeadlessRunner {
           echo "host:port:user:pass" | PhoneFarm --rom-set-proxy SERIAL USER   (gán proxy mới cho profile, gọi thử HTTPS trước khi lưu)
           PhoneFarm --install-apps SERIAL   (cài Gboard, Threads, Instagram vào profile đang dùng, đặt Gboard làm bàn phím)
           PhoneFarm --rom-usb SERIAL USER on|off   (on: profile chỉ ra mạng qua cáp USB và máy tính, rút cáp là mất mạng; off: điện thoại tự nối proxy)
+          echo "<mật khẩu mở app>" | PhoneFarm --comment-once SERIAL promotion|ordinary   (một lượt bình luận thật trên profile đang dùng; promotion kèm 3 ảnh)
           echo "<mật khẩu mở app>" | PhoneFarm --update-profile SERIAL   (AI viết bio + ảnh đại diện ngẫu nhiên cho profile đang dùng)
         Trạng thái ghi tại: \(AutomaticLaunch.statusURL.path)
 
@@ -332,6 +333,28 @@ enum HeadlessRunner {
                 printJSON(["ok": false, "error": error.localizedDescription])
             }
             progress.cancel()
+            manager.stopAll()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { exit(code) }
+        }
+        dispatchMain()
+    }
+
+    /// `--comment-once SERIAL promotion|ordinary`: one real comment round on the profile in use (needs the app password).
+    static func commentOnce(serial: String, kind: ThreadsCommentKind) -> Never {
+        let manager = DeviceManager()
+        Task { @MainActor in
+            var code: Int32 = 1
+            do {
+                guard let key = ThreadsKey.load() else { throw ThreadsAutomation.BrowseError(errorDescription: "Chưa có khóa AI.") }
+                let device = try await readyPhone(manager, serial: serial)
+                let result = try await manager.commentOnce(device, key: key, kind: kind) { progress in
+                    FileHandle.standardError.write(Data((progress.message + "\n").utf8))
+                }
+                printJSON(["ok": result.submitted, "message": result.message, "link": result.link ?? ""])
+                code = result.submitted ? 0 : 1
+            } catch {
+                printJSON(["ok": false, "error": error.localizedDescription])
+            }
             manager.stopAll()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { exit(code) }
         }

@@ -55,8 +55,34 @@ final class AccessibilitySession {
         }
     }
 
+    /**
+     * Phone Farm deletes this helper's own file (its CLASSPATH) to stop it: when the run was cancelled or timed out,
+     * and after it ended. A helper started apart from the adb session (through su, so it outlives a USB reset) is not
+     * killed with that session, and Android lets only one UiAutomation connect at a time, so one left running would
+     * block every helper after it. Exits as soon as the file is gone.
+     */
+    private static void exitWhenRemoved() {
+        String marker = System.getenv("CLASSPATH");
+        if (marker == null || marker.isEmpty() || marker.contains(":")) return;
+        java.io.File file = new java.io.File(marker);
+        if (!file.exists()) return;
+        Thread watcher = new Thread(() -> {
+            while (true) {
+                SystemClock.sleep(300);
+                if (!file.exists()) {
+                    System.out.println("{\"error\":\"cancelled\"}");
+                    System.out.flush();
+                    System.exit(130);
+                }
+            }
+        }, "PhoneFarmStop");
+        watcher.setDaemon(true);
+        watcher.start();
+    }
+
     static void run(Operation operation) throws Exception {
         requireProfile();
+        exitWhenRemoved();
         HandlerThread callbacks = new HandlerThread("PhoneFarmAccessibility");
         callbacks.start();
         try {

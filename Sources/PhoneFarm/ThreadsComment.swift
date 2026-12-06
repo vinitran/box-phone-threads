@@ -105,6 +105,7 @@ enum ThreadsComment {
     }
 
     private struct ClearReplyRequest: Encodable { let action = "clear_reply" }
+    private struct DiscardDraftRequest: Encodable { let action = "discard_draft" }
 
     private struct LinkTargetRequest: Encodable {
         let action = "link_target"
@@ -214,6 +215,9 @@ enum ThreadsComment {
         try await ThreadsAttachments.cleanupSubmitted(adb: adb, serial: serial)
         let batch: ThreadsAttachments.Batch?
         if kind.photoCount > 0 {
+            // Without photo access Android asks inside Threads' gallery, after the picker already looks open, and the
+            // comment ends as "photos_changed". A profile not activated through the app (or by an older version) lacks it.
+            await MediaPermissions.grant(adb: adb, serial: serial, user: nil)
             let settings = try PhoneFarmStore.shared.get().threadsSettings().validated()
             batch = try await ThreadsAttachments.prepare(adb: adb, serial: serial, images: settings.pickImages(), progress: progress)
         } else { batch = nil }
@@ -225,7 +229,15 @@ enum ThreadsComment {
         progress(DeviceProgress(message: "Đang tìm bài để bình luận"))
         let request = Request(id: id, action: "reply",
                               reply: text, stable: stable, forward: forward)
-        let prepared = try await perform(request, adb: adb, serial: serial, progress: progress)
+        var prepared = try await perform(request, adb: adb, serial: serial, progress: progress)
+        if prepared.actionStatus == "draft_exists" {
+            // A failed attempt on this post left its text and photos behind: drop that draft and open the post again.
+            progress(DeviceProgress(message: "Bài đang có bản nháp cũ chưa gửi · đang bỏ bản nháp"))
+            let discarded = try await perform(DiscardDraftRequest(), adb: adb, serial: serial, progress: progress)
+            if discarded.actionStatus == "draft_discarded" {
+                prepared = try await perform(request, adb: adb, serial: serial, progress: progress)
+            }
+        }
         guard prepared.actionStatus == "reply_ready", let target = prepared.target, let author = prepared.author,
               let postID = prepared.postID
         else {
@@ -233,12 +245,18 @@ enum ThreadsComment {
             return prepared.actionStatus
         }
         if !keys.isEmpty {
-            progress(DeviceProgress(message: "Đang đọc vị trí phím Gboard"))
-            let typing = TelexTyping(adb: adb, serial: serial)
-            let context = try await typing.prepare(for: keys)
-            try await typing.typeText(text, context: context, pauseMilliseconds: 140...260, requireEmpty: true) { done, total in
-                progress(DeviceProgress(message: "Đang gõ Telex · \(done)/\(total) phím",
-                                        completed: done, total: total))
+            do {
+                progress(DeviceProgress(message: "Đang đọc vị trí phím Gboard"))
+                let typing = TelexTyping(adb: adb, serial: serial)
+                let context = try await typing.prepare(for: keys)
+                try await typing.typeText(text, context: context, pauseMilliseconds: 140...260, requireEmpty: true) { done, total in
+                    progress(DeviceProgress(message: "Đang gõ Telex · \(done)/\(total) phím",
+                                            completed: done, total: total))
+                }
+            } catch {
+                // Nothing was posted: do not leave the three prepared photos in the gallery.
+                if let batch { _ = await Task.detached { await ThreadsAttachments.remove(batch, adb: adb, serial: serial) }.value }
+                throw error
             }
         }
         try ThreadsLoop.checkDeadline(deadline)
@@ -292,6 +310,13 @@ enum ThreadsComment {
             DiagnosticLog.record("Thư viện ảnh lỗi", reason: "Chưa mở được thư viện ảnh ở bước \(response.phase ?? "?")",
                                  raw: response.screen ?? "(điện thoại không gửi ảnh chụp màn hình)", serial: serial)
             logger.error("Gallery failed at \(response.phase ?? "unknown", privacy: .public): \((response.screen ?? "").replacingOccurrences(of: "\n", with: " | "), privacy: .public)")
+        }
+        if response.actionStatus != "gallery_unavailable", let screen = response.screen, !screen.isEmpty {
+            // What the phone showed when this step failed, so "chưa mở được ô bình luận" can be traced to its cause.
+            let action = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(request)) as? [String: Any])?["action"] as? String
+            ROMDebugLog.record(serial, "Threads \(action ?? "?") → \(response.actionStatus) · \(response.phase ?? "-") · \(response.reason ?? "-") · "
+                + screen.replacingOccurrences(of: "\n", with: " | "))
+            logger.error("Threads \(action ?? "?", privacy: .public) failed: \(response.actionStatus, privacy: .public)")
         }
         if response.actionStatus == "target_changed" {
             logger.error("Reply verification failed at \(response.phase ?? "unknown", privacy: .public): \(response.reason ?? "unknown", privacy: .public)")

@@ -38,6 +38,17 @@ enum PhoneFarmEntryPoint {
             }
             HeadlessRunner.updateProfile(serial: arguments[1])
         }
+        if arguments.first == "--comment-once" {
+            guard arguments.count == 3, let kind = ThreadsCommentKind(rawValue: arguments[2]) else {
+                FileHandle.standardError.write(Data("Dùng: echo \"<mật khẩu mở app>\" | PhoneFarm --comment-once SERIAL promotion|ordinary\n".utf8))
+                exit(2)
+            }
+            do { try ThreadsKey.unlockFromStandardInput() } catch {
+                HeadlessRunner.printJSON(["ok": false, "error": "Sai mật khẩu mở app (không mở được khoá AI)."])
+                exit(1)
+            }
+            HeadlessRunner.commentOnce(serial: arguments[1], kind: kind)
+        }
         if arguments.first == "--rom-profiles", arguments.count == 2 {
             HeadlessRunner.listROMProfiles(serial: arguments[1])
         }

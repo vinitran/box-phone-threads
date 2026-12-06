@@ -108,6 +108,15 @@ enum AndroidAccessibility {
         case deviceProfile = "DeviceProfileReader"
         case gboardSetup = "GboardSetup"
         case gboardSelect = "GboardSetup select"
+
+        /// Steps that take long enough to meet a USB reset (typing, reading the feed, acting in Threads, setting up
+        /// Gboard) run apart from the adb session on a rooted phone; quick reads stay on the plain pipe.
+        var runsDetached: Bool {
+            switch self {
+            case .keyboard, .proxyCheck, .deviceProfile, .gboardSelect: return false
+            default: return true
+            }
+        }
     }
 
     static func read(adb: URL, serial: String, entry: Entry, timeout: Int = 8, payload: Data? = nil, readerURL: URL? = nil, expectedUser: Int? = nil,
@@ -120,7 +129,8 @@ enum AndroidAccessibility {
         let remotePath = "/data/local/tmp/phone-farm-\(UUID().uuidString).dex"
         let device = ["-s", serial]
         defer {
-            if let cleanup = try? RunningCommand(adb, arguments: device + ["shell", "rm", "-f", remotePath, remotePath + ".json"]) {
+            if let cleanup = try? RunningCommand(adb, arguments: device + ["shell", "rm", "-f", remotePath, remotePath + ".json",
+                                                                          remotePath + ".out", remotePath + ".exit", remotePath + ".exit.tmp"]) {
                 Task { _ = await cleanup.result(timeout: 8) }
             }
         }
@@ -148,24 +158,115 @@ enum AndroidAccessibility {
         }
         let userEnvironment = (session?.userID ?? expectedUser).map { "PF_EXPECTED_USER=\($0) " } ?? ""
         let timeEnvironment = ThreadsRunContext.deadline.map { "PF_ACTION_DEADLINE=\($0.timeIntervalSince1970) " } ?? ""
-        let script = "chmod 444 \(remotePath) && \(userEnvironment)\(timeEnvironment)CLASSPATH=\(remotePath) timeout \(timeout) app_process /system/bin \(entry.rawValue)\(argument)"
+        let launch = "\(userEnvironment)\(timeEnvironment)CLASSPATH=\(remotePath) timeout \(timeout) app_process /system/bin \(entry.rawValue)\(argument)"
         try Task.checkCancellation()
-        let command = try RunningCommand(adb, arguments: device + ["shell", script])
-        let read = { @Sendable in await command.result(timeout: TimeInterval(timeout + 2), outputLimit: 256_000) { line in
-            guard let onProgress,
-                  let update = try? JSONDecoder().decode(Progress.self, from: Data(line.utf8)),
-                  update.event == "progress" else { return }
-            await onProgress(update)
-        } }
-        let result = await withTaskCancellationHandler(operation: read, onCancel: {
-            if let cancel = try? RunningCommand(adb, arguments: device + ["shell", "rm", "-f", remotePath]) {
-                Task { _ = await cancel.result(timeout: 8) }
-            }
-            if entry != .keyboardType { command.stop() }
-        })
+        let result: CommandResult
+        if entry.runsDetached, session != nil,
+           let detached = await DetachedHelper.run(adb: adb, serial: serial, remotePath: remotePath, launch: launch,
+                                                   timeout: timeout, step: entry.rawValue, onProgress: onProgress) {
+            result = detached
+        } else {
+            let command = try RunningCommand(adb, arguments: device + ["shell", "chmod 444 \(remotePath) && \(launch)"])
+            let read = { @Sendable in await command.result(timeout: TimeInterval(timeout + 2), outputLimit: 256_000) { line in
+                guard let onProgress, let update = progressUpdate(line) else { return }
+                await onProgress(update)
+            } }
+            result = await withTaskCancellationHandler(operation: read, onCancel: {
+                if let cancel = try? RunningCommand(adb, arguments: device + ["shell", "rm", "-f", remotePath]) {
+                    Task { _ = await cancel.result(timeout: 8) }
+                }
+                if entry != .keyboardType { command.stop() }
+            })
+        }
         if session != nil && result.output.contains(#"{"error":"profile_changed"}"#) { throw ROMError.wrongProfile }
         if result.output.contains(#"{"error":"session_expired"}"#) { throw ThreadsLoop.SliceEnded() }
         return result
+    }
+
+    static func progressUpdate(_ line: String) -> Progress? {
+        guard let update = try? JSONDecoder().decode(Progress.self, from: Data(line.utf8)), update.event == "progress" else { return nil }
+        return update
+    }
+}
+
+/// When the phone's USB link resets, adbd restarts and Android kills every process the adb session started (even
+/// `setsid` ones), so a comment stopped half typed ("gõ bình luận: mã thoát 255") or a feed read ended as an unreadable
+/// reply; seen every few minutes on a phone whose USB-C power negotiation kept firing. On a rooted phone the helper is
+/// started through `su 2000`: the same shell user, outside adbd's process group, so it goes on through such a drop. Its
+/// output is read back from files, and the USB proxy path the drop removed is pointed at the phone again.
+enum DetachedHelper {
+    static let separator = "__PF_HELPER_OUTPUT__"
+    static let notStarted = "__PF_NO_OUTPUT__"
+
+    static func startScript(remotePath: String, launch: String) -> String {
+        let output = remotePath + ".out", exit = remotePath + ".exit"
+        let inner = "\(launch) > \(output) 2>&1; echo \\$? > \(exit).tmp; mv \(exit).tmp \(exit)"
+        return "chmod 444 \(remotePath) && su 2000 -c \"sh -c '\(inner)' < /dev/null > /dev/null 2>&1 &\""
+    }
+
+    static func pollScript(remotePath: String) -> String {
+        "cat \(remotePath).exit 2>/dev/null; echo \(separator); cat \(remotePath).out 2>/dev/null || echo \(notStarted)"
+    }
+
+    /// The exit status once the helper ended (nil while it runs), what it printed so far, and whether it has started.
+    static func parse(_ poll: String) -> (exit: Int32?, output: String, started: Bool) {
+        guard let range = poll.range(of: separator + "\n") ?? poll.range(of: separator) else { return (nil, "", false) }
+        let status = Int32(poll[..<range.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines))
+        let output = String(poll[range.upperBound...])
+        if output.trimmingCharacters(in: .whitespacesAndNewlines) == notStarted { return (status, "", false) }
+        return (status, output, true)
+    }
+
+    /// nil when `su` is missing or refused: nothing was started and the caller runs the helper over the adb session instead.
+    static func run(adb: URL, serial: String, remotePath: String, launch: String, timeout: Int, step: String = "trình trợ giúp",
+                    pollInterval: Duration = .milliseconds(700), startGrace: TimeInterval = 12,
+                    onProgress: (@Sendable (AndroidAccessibility.Progress) async -> Void)?) async -> CommandResult? {
+        func shell(_ script: String) async -> CommandResult {
+            guard let command = try? RunningCommand(adb, arguments: ["-s", serial, "shell", script]) else { return CommandResult(status: 255, data: Data()) }
+            return await command.result(timeout: 15, outputLimit: 2_000_000)
+        }
+        let started = await shell(startScript(remotePath: remotePath, launch: launch))
+        // 255 is adb losing the phone, not su refusing: the helper may have started, so it is looked for, never started twice.
+        if started.status != 0 && started.status != 255 { return nil }
+        let begun = Date()
+        let deadline = begun.addingTimeInterval(TimeInterval(timeout + 20))
+        var dropped = started.status == 255
+        var seen = false
+        var delivered = 0
+        var output = ""
+        func finish(_ status: Int32) async -> CommandResult {
+            if dropped {
+                ROMDebugLog.record(serial, "\(step): USB rớt giữa chừng, điện thoại vẫn làm tiếp · kết thúc mã \(status)")
+                await USBProxyBridge.restoreAfterDrop(adb: adb, serial: serial)
+            }
+            return CommandResult(status: status, data: Data(output.utf8))
+        }
+        while Date() < deadline {
+            if Task.isCancelled {
+                _ = await shell("rm -f \(remotePath)") // the helper exits as soon as its own file is gone
+                return CommandResult(status: 130, data: Data(output.utf8))
+            }
+            try? await Task.sleep(for: pollInterval)
+            let poll = await shell(pollScript(remotePath: remotePath))
+            guard poll.status == 0 else { dropped = true; continue }
+            let state = parse(poll.output)
+            if state.started {
+                seen = true
+                output = state.output
+                let lines = output.split(separator: "\n", omittingEmptySubsequences: false)
+                let complete = max(0, lines.count - 1)
+                if let onProgress {
+                    for line in lines[min(delivered, complete)..<complete] {
+                        if let update = AndroidAccessibility.progressUpdate(String(line)) { await onProgress(update) }
+                    }
+                }
+                delivered = max(delivered, complete)
+            } else if !seen, Date().timeIntervalSince(begun) > startGrace {
+                return await finish(255) // never started (the start was lost with the USB link)
+            }
+            if let exit = state.exit { return await finish(exit) }
+        }
+        return await finish(124)
     }
 }
 

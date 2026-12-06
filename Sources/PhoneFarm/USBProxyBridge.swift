@@ -163,6 +163,20 @@ enum USBProxyBridge {
         return port
     }
 
+    /// adb forgets its `adb reverse` mappings when the phone's adbd restarts (the USB link reset), and a USB-only
+    /// profile then has no way out to its proxy. Points the phone at this computer's bridge again when one runs for
+    /// it; a phone that never used the cable path is left alone.
+    static func restoreAfterDrop(adb: URL, serial: String, directory: URL = supportDirectory) async {
+        guard let state = readState(serial: serial, directory: directory), isListening(port: state.port),
+              await isOurBridge(pid: state.pid) else { return }
+        do {
+            try await pointPhoneAtBridge(adb: adb, serial: serial, port: state.port)
+            ROMDebugLog.record(serial, "cầu USB: đã nối lại adb reverse sau khi USB rớt (cổng \(state.port))")
+        } catch {
+            ROMDebugLog.record(serial, "cầu USB: chưa nối lại được adb reverse sau khi USB rớt · \(error.localizedDescription)")
+        }
+    }
+
     /// What decides whether the cable's proxy path works, written to the debug log when a check fails:
     /// the bridge (pid, port, listening, last lines of its log), the `adb reverse` mappings, and the phone's tun0 network.
     static func recordEnvironment(adb: URL, serial: String, directory: URL = supportDirectory) async {

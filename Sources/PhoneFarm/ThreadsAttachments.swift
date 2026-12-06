@@ -52,7 +52,7 @@ enum ThreadsAttachments {
                 try Task.checkCancellation()
                 progress(DeviceProgress(message: "Đang chuyển ảnh mới \(index + 1)/3 · thêm chấm pixel ngẫu nhiên", completed: index, total: 3))
                 _ = try await pushVariant(adb: adb, serial: serial, source: images[index], path: paths[index])
-                _ = try await command(adb, serial, ["shell", "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://" + paths[index]])
+                _ = try await command(adb, serial, ["shell", scanCommand + paths[index]])
             }
             var registered: [String: Int] = [:]
             for _ in 0..<16 {
@@ -105,7 +105,7 @@ enum ThreadsAttachments {
                 if cache.uploadedHashes == nil { cache.uploadedHashes = [:] }
                 cache.uploadedHashes?[name] = uploadedHash
             }
-            _ = try await command(adb, serial, ["shell", "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://" + path])
+            _ = try await command(adb, serial, ["shell", scanCommand + path])
             for _ in 0..<16 where registered[name] == nil {
                 try await Task.sleep(for: .milliseconds(350))
                 registered = try await registeredImages(adb: adb, serial: serial, album: cache.album)
@@ -218,7 +218,12 @@ enum ThreadsAttachments {
         }
     }
 
-    private static func command(_ adb: URL, _ serial: String, _ arguments: [String]) async throws -> CommandResult {
+    /// A foreground broadcast. A normal one waits in the system's background queue, which Google Play Services can fill
+    /// with hundreds of `gcm.ACTION_SCHEDULE` intents on a profile with several Google apps; the scan then did not
+    /// finish within 30 s and the photos were never registered ("Không chuẩn bị được ảnh trên Android").
+    static let scanCommand = "am broadcast --receiver-foreground -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://"
+
+    static func command(_ adb: URL, _ serial: String, _ arguments: [String]) async throws -> CommandResult {
         try Task.checkCancellation()
         let session = try ROMRuntime.shared.session(serial)
         try await ROMRuntime.checkForeground(session, adb: adb, serial: serial)
@@ -229,7 +234,12 @@ enum ThreadsAttachments {
                 let path = arguments[2]
                 guard path.hasPrefix(session.mediaRoot), path.range(of: #"[^a-zA-Z0-9/._-]"#, options: .regularExpression) == nil else { throw ROMError.wrongProfile }
                 let staging = "/data/local/tmp/pf-image-" + UUID().uuidString + ".png"
-                let uploaded = await (try RunningCommand(adb, arguments: ["-s", serial, "push", arguments[1], staging])).result(timeout: 30)
+                var uploaded = await (try RunningCommand(adb, arguments: ["-s", serial, "push", arguments[1], staging])).result(timeout: 30)
+                for _ in 0..<transportRetries where uploaded.status != 0 {
+                    try await Task.sleep(for: transportRetryDelay)
+                    try await ROMRuntime.checkForeground(session, adb: adb, serial: serial)
+                    uploaded = await (try RunningCommand(adb, arguments: ["-s", serial, "push", arguments[1], staging])).result(timeout: 30)
+                }
                 guard uploaded.status == 0 else {
                     _ = await (try? RunningCommand(adb, arguments: ["-s", serial, "shell", "rm", "-f", staging]))?.result(timeout: 8)
                     throw ROMError.failed
@@ -246,8 +256,17 @@ enum ThreadsAttachments {
                 args = ["shell", "su", "-c", quote(script)]
             }
         }
-        let result = await (try RunningCommand(adb, arguments: ["-s", serial] + args)).result(timeout: 30, outputLimit: 32_000)
+        var result = await (try RunningCommand(adb, arguments: ["-s", serial] + args)).result(timeout: 30, outputLimit: 32_000)
+        // 255 is adb losing the phone (the USB link reset for a second), not the command failing. Every step here
+        // (mkdir -p, copy, media scan, query, setting the same values, removing) can run again safely.
+        for _ in 0..<transportRetries where result.status == 255 {
+            try await Task.sleep(for: transportRetryDelay)
+            try await ROMRuntime.checkForeground(session, adb: adb, serial: serial)
+            result = await (try RunningCommand(adb, arguments: ["-s", serial] + args)).result(timeout: 30, outputLimit: 32_000)
+        }
         guard result.status == 0 else { throw ThreadsSettings.SettingsError("Không chuẩn bị được ảnh trên Android. " + result.output.suffix(300)) }
         return result
     }
+    static let transportRetries = 2
+    static var transportRetryDelay: Duration = .seconds(2)
 }

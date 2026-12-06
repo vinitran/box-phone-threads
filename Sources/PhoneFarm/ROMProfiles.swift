@@ -182,7 +182,9 @@ struct ROMProfilesClient: Sendable {
             let user = request.userId.map { " user=\($0)" } ?? ""
             ROMDebugLog.record(logSerial, "rpc \(request.operation)\(user) → \(outcome) (\(Int(Date().timeIntervalSince(started))) s)")
         }
-        for attempt in 0...busyRetries {
+        var busyUsed = 0
+        var transportRetries = 0
+        while true {
             try Task.checkCancellation()
             let result: CommandResult
             do { result = try await transport(data, timeout) }
@@ -191,6 +193,12 @@ struct ROMProfilesClient: Sendable {
             struct Envelope: Decodable { let apiVersion: Int; let ok: Bool; let errorCode: String?; let error: String? }
             guard let envelope = try? JSONDecoder().decode(Envelope.self, from: result.data) else {
                 note("phản hồi không đọc được (mã thoát \(result.status), \(result.data.count) byte)")
+                // adb can drop for a second right after a profile switch. A read changes nothing, so it is asked again.
+                if Self.readOnlyOperations.contains(request.operation), result.status != 0, transportRetries < Self.readRetries {
+                    transportRetries += 1
+                    try await Task.sleep(for: Self.readRetryDelay)
+                    continue
+                }
                 throw result.status == 0 ? ROMError.invalidResponse : ROMError.resultUnknown
             }
             guard envelope.apiVersion == 1 else { note("apiVersion \(envelope.apiVersion)"); throw ROMError.invalidResponse }
@@ -202,7 +210,8 @@ struct ROMProfilesClient: Sendable {
             // The engine's own words are kept for the log only; the app shows fixed messages.
             note("lỗi \(envelope.errorCode ?? "-"): \(String((envelope.error ?? "").prefix(160)))")
             if envelope.errorCode == "BUSY" {
-                guard attempt < busyRetries else { throw ROMError.busy }
+                guard busyUsed < busyRetries else { throw ROMError.busy }
+                busyUsed += 1
                 try await Task.sleep(for: .seconds(1))
                 continue
             }
@@ -217,8 +226,12 @@ struct ROMProfilesClient: Sendable {
             if envelope.error?.hasPrefix("Timed out: am") == true { throw ROMError.switchTimedOut }
             throw ROMError.failed
         }
-        throw ROMError.busy
     }
+    /// Operations that only read the phone. Never add one that creates, switches, deletes or edits a profile: a
+    /// failed transport can happen after such a change committed.
+    static let readOnlyOperations: Set<String> = ["profile.list", "proxy.status", "network.verify", "proxy.egress"]
+    static let readRetries = 2
+    static var readRetryDelay: Duration = .seconds(2)
     /// Moves the profile's saved proxy between the phone's own network and the USB cable. The bridge on the computer
     /// has to be running first for "adb-reverse": the engine tries the proxy through it before it changes anything.
     func setTransport(user: Int, usb: Bool) async throws {
@@ -264,7 +277,17 @@ final class ROMRuntime: @unchecked Sendable {
     }
     static func checkForeground(_ session: ROMSession?, adb: URL, serial: String) async throws {
         guard let session else { return }
-        let result = await (try RunningCommand(adb, arguments: ["-s", serial, "shell", "am", "get-current-user"])).result(timeout: 8)
-        guard result.status == 0, Int(result.output.trimmingCharacters(in: .whitespacesAndNewlines)) == session.userID else { throw ROMError.wrongProfile }
+        // No answer is not another profile: the USB link can reset for a second or two (adbd restarts), so ask again.
+        for attempt in 0...foregroundRetries {
+            let result = await (try RunningCommand(adb, arguments: ["-s", serial, "shell", "am", "get-current-user"])).result(timeout: 8)
+            if result.status == 0 {
+                guard Int(result.output.trimmingCharacters(in: .whitespacesAndNewlines)) == session.userID else { throw ROMError.wrongProfile }
+                return
+            }
+            if attempt < foregroundRetries { try await Task.sleep(for: foregroundRetryDelay) }
+        }
+        throw ROMError.wrongProfile
     }
+    static let foregroundRetries = 2
+    static var foregroundRetryDelay: Duration = .seconds(2)
 }
