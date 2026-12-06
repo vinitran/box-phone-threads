@@ -183,6 +183,15 @@ enum USBProxyBridge {
         }
         let tun = await USBTether.isConnected(adb: adb, serial: serial)
         ROMDebugLog.record(serial, "môi trường: điện thoại có mạng tun0 đã kết nối=\(tun)")
+        if let command = try? RunningCommand(adb, arguments: ["-s", serial, "shell", "dumpsys", "connectivity"]) {
+            let output = await command.result(timeout: 10, outputLimit: 400_000).output
+            let vpn = output.split(whereSeparator: \.isNewline).filter { $0.contains("NetworkAgentInfo{") && $0.contains("tun0") }
+                .map { line -> String in
+                    let uids = line.range(of: "Uids: <").map { String(line[$0.lowerBound...].prefix(70)) } ?? "không có Uids"
+                    return (line.contains("CONNECTED/CONNECTED") ? "CONNECTED" : "chưa CONNECTED") + " " + uids
+                }
+            ROMDebugLog.record(serial, "môi trường: mạng tun0 · \(vpn.isEmpty ? "không có" : vpn.joined(separator: " | "))")
+        }
         if let command = try? RunningCommand(adb, arguments: ["-s", serial, "shell", "am", "get-current-user"]) {
             let result = await command.result(timeout: 10)
             ROMDebugLog.record(serial, "môi trường: user Android đang chạy · \(result.output)")
@@ -220,14 +229,22 @@ enum USBProxyBridge {
         // Granting the VPN consent here avoids the "Connection request" dialog.
         _ = await adbRun(["shell", "appops", "set", "--user", String(user), package, "ACTIVATE_VPN", "allow"], timeout: 10)
         _ = await adbRun(["shell", "am", "force-stop", package], timeout: 15)
-        let start = await adbRun(["shell", "am", "start", "--user", String(user), "-a", "com.genymobile.gnirehtet.START",
-                                  "-n", USBTether.activity, "--esa", "dnsServers", "8.8.8.8,1.1.1.1"])
-        guard start?.status == 0, start?.output.contains("Error") != true else {
-            throw BridgeError("Không bật được mạng USB trên điện thoại. " + (start?.diagnostics ?? ""))
-        }
-        for _ in 0..<40 {
-            if await USBTether.isConnected(adb: adb, serial: serial, user: user) { return }
-            try await Task.sleep(for: .milliseconds(500))
+        // The tunnel app can take a while to come up on a user that has only just started, so a second try follows the first.
+        for attempt in 1...2 {
+            if attempt > 1 {
+                ROMDebugLog.record(serial, "mạng USB (tun0) user \(user): chưa lên sau lần \(attempt - 1), khởi động lại app mạng USB")
+                _ = await adbRun(["shell", "am", "force-stop", package], timeout: 15)
+            }
+            let start = await adbRun(["shell", "am", "start", "--user", String(user), "-a", "com.genymobile.gnirehtet.START",
+                                      "-n", USBTether.activity, "--esa", "dnsServers", "8.8.8.8,1.1.1.1"])
+            guard start?.status == 0, start?.output.contains("Error") != true else {
+                ROMDebugLog.record(serial, "mạng USB (tun0) user \(user): am start lỗi · \(start?.diagnostics ?? "không chạy được lệnh")")
+                throw BridgeError("Không bật được mạng USB trên điện thoại. " + (start?.diagnostics ?? ""))
+            }
+            for _ in 0..<40 {
+                if await USBTether.isConnected(adb: adb, serial: serial, user: user) { return }
+                try await Task.sleep(for: .milliseconds(500))
+            }
         }
         throw BridgeError("Mạng USB trên điện thoại chưa bật. Mở khóa điện thoại và thử lại.")
     }

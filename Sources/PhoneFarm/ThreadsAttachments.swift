@@ -142,18 +142,29 @@ enum ThreadsAttachments {
         return hash
     }
 
+    /// The images table including rows still marked pending (see `registeredImages`).
+    private static let pendingInclusiveImages = "content://media/external/images/media?includePending=1"
+
     private static func registeredImages(adb: URL, serial: String, album: String) async throws -> [String: Int] {
-        let query = "content query --uri content://media/external/images/media --projection _id:_display_name:width:height:is_pending --where \"relative_path='Pictures/\(album)/'\""
+        // includePending: on some phones (Android 10, secondary users) the first file copied into a new album is
+        // registered as is_pending=1 and stays hidden from a plain query, so the import looked as if it never
+        // arrived. The caller turns pending off afterwards (is_pending 1 -> 0), which finishes that row.
+        let query = "content query --uri \"\(pendingInclusiveImages)\" --projection _id:_display_name:width:height:is_pending --where \"relative_path='Pictures/\(album)/'\""
         let result = try await command(adb, serial, ["shell", query])
+        return parseRegistered(result.output)
+    }
+
+    /// Image rows from a `content query` listing, by display name. Pending rows count: see `registeredImages`.
+    static func parseRegistered(_ output: String) -> [String: Int] {
         var registered: [String: Int] = [:]
-        for line in result.output.split(whereSeparator: \.isNewline) {
+        for line in output.split(whereSeparator: \.isNewline) {
             let fields = line.components(separatedBy: ", ").reduce(into: [String: String]()) { values, field in
                 let parts = field.components(separatedBy: "=")
                 if parts.count == 2 { values[parts[0].components(separatedBy: " ").last!] = parts[1] }
             }
             // Android 10 registers scanned files without width/height (NULL); only reject explicit bad sizes.
             func sizeOK(_ value: String?) -> Bool { value == "NULL" || (Int(value ?? "") ?? 0) > 0 }
-            if fields["is_pending"] == "0", let id = fields["_id"].flatMap(Int.init),
+            if let id = fields["_id"].flatMap(Int.init),
                let name = fields["_display_name"], sizeOK(fields["width"]), sizeOK(fields["height"]) { registered[name] = id }
         }
         return registered
@@ -171,11 +182,11 @@ enum ThreadsAttachments {
 
     private static func removeFiles(_ batch: Batch, adb: URL, serial: String) async -> Bool {
         do {
-            _ = try await command(adb, serial, ["shell", "content delete --uri content://media/external/images/media --where \"relative_path='Pictures/\(batch.album)/'\""])
+            _ = try await command(adb, serial, ["shell", "content delete --uri \"\(pendingInclusiveImages)\" --where \"relative_path='Pictures/\(batch.album)/'\""])
             // Includes partially transferred files not yet registered by MediaStore.
             // isDisposable restricts this path to a single generated PF-<UUID> album.
             _ = try await command(adb, serial, ["shell", "rm", "-rf", ((try ROMRuntime.shared.session(serial))?.mediaRoot ?? "/sdcard/Pictures/") + batch.album])
-            let remaining = try await command(adb, serial, ["shell", "content query --uri content://media/external/images/media --projection _id --where \"relative_path='Pictures/\(batch.album)/'\""])
+            let remaining = try await command(adb, serial, ["shell", "content query --uri \"\(pendingInclusiveImages)\" --projection _id --where \"relative_path='Pictures/\(batch.album)/'\""])
             return !remaining.output.contains("_id=")
         } catch { return false }
     }
