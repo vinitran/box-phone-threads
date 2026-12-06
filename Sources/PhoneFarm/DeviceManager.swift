@@ -1214,8 +1214,15 @@ extension DeviceManager {
         }
         let ip: String
         do {
-            let verified = try await client.call(ROMRequest(operation: "network.verify", userId: active.userID), timeout: 90)
+            // Right after the tunnel comes up the first check can still fail; look again before locking Threads.
+            var verified = try await client.call(ROMRequest(operation: "network.verify", userId: active.userID), timeout: 90)
             ROMDebugLog.record(serial, "verify: network.verify · \(verified.verifySummary)")
+            for attempt in 1..<Self.networkVerifyAttempts where !verified.passed {
+                try await Task.sleep(for: .seconds(3))
+                if active.usesUSB, let adb = ToolPaths.adb() { try await USBProxyBridge.ensureNetwork(adb: adb, serial: serial, user: active.userID) }
+                verified = try await client.call(ROMRequest(operation: "network.verify", userId: active.userID), timeout: 90)
+                ROMDebugLog.record(serial, "verify: network.verify lần \(attempt + 1) · \(verified.verifySummary)")
+            }
             guard verified.passed else { throw ROMError.notProtectedBecause("kiểm tra mạng của profile thất bại: \(verified.verifySummary)") }
             let egress = try await client.call(ROMRequest(operation: "proxy.egress", userId: active.userID), timeout: 60)
             ROMDebugLog.record(serial, "verify: proxy.egress · ip=\(egress.egressIP ?? "không đọc được")")
@@ -1569,6 +1576,7 @@ extension DeviceManager {
     }
 
     nonisolated static let pollFailuresBeforeStop = 3
+    nonisolated static let networkVerifyAttempts = 3
 
     /// The active profile's proxy has no internet during a window; only this profile is locked.
     struct ProfileProxyDown: LocalizedError, ThreadsLoopStop {

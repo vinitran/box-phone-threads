@@ -40,3 +40,19 @@ final class ROMDebugLogTests: XCTestCase {
         XCTAssertFalse(ROMDebugLog.reaperScript.contains("rm -rf"))
     }
 }
+
+final class USBTetherUserTests: XCTestCase {
+    // A line of `dumpsys connectivity` from a phone whose profile user 10 runs the tunnel.
+    private let line = "NetworkAgentInfo{ ni{[type: VPN[], state: CONNECTED/CONNECTED]} lp{{InterfaceName: tun0 LinkAddresses: [ 10.0.0.2/32 ]}} nc{[ Transports: VPN Uids: <{1000000-1010252, 1010254-1099999}> EstablishingAppUid: 1010253]} Score{101} }"
+
+    func testTheTunnelOfAnotherUserDoesNotCountForTheNewProfile() {
+        XCTAssertTrue(USBTether.carriesUser(line, user: 10))
+        XCTAssertFalse(USBTether.carriesUser(line, user: 0))
+        XCTAssertFalse(USBTether.carriesUser(line, user: 11))
+        XCTAssertFalse(USBTether.carriesUser(line, user: 13))
+    }
+
+    func testALineWithoutUidRangesIsTakenAsServingTheUser() {
+        XCTAssertTrue(USBTether.carriesUser("NetworkAgentInfo{ VPN CONNECTED InterfaceName: tun0 }", user: 13))
+    }
+}

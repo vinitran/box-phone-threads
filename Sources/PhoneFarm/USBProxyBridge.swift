@@ -197,7 +197,7 @@ enum USBProxyBridge {
     /// VPN has nowhere to send packets, and the engine's firewall already redirects each TCP connection and DNS
     /// query to the loopback proxy and rejects the rest, so this network carries nothing and cannot be a way around the proxy.
     static func ensureNetwork(adb: URL, serial: String, user: Int, apk: URL? = USBTether.Tools.bundled?.apk) async throws {
-        if await USBTether.isConnected(adb: adb, serial: serial) { return }
+        if await USBTether.isConnected(adb: adb, serial: serial, user: user) { return }
         guard let apk else { throw BridgeError("Bản Phone Farm này thiếu gnirehtet.apk. Hãy cập nhật app.") }
         func adbRun(_ arguments: [String], timeout: TimeInterval = 30) async -> CommandResult? {
             guard let command = try? RunningCommand(adb, arguments: ["-s", serial] + arguments) else { return nil }
@@ -226,7 +226,7 @@ enum USBProxyBridge {
             throw BridgeError("Không bật được mạng USB trên điện thoại. " + (start?.diagnostics ?? ""))
         }
         for _ in 0..<40 {
-            if await USBTether.isConnected(adb: adb, serial: serial) { return }
+            if await USBTether.isConnected(adb: adb, serial: serial, user: user) { return }
             try await Task.sleep(for: .milliseconds(500))
         }
         throw BridgeError("Mạng USB trên điện thoại chưa bật. Mở khóa điện thoại và thử lại.")

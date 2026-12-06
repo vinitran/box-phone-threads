@@ -169,15 +169,30 @@ enum USBTether {
         throw TetherError("VPN trên điện thoại chưa bật. Mở khóa điện thoại và bấm OK nếu Android hỏi quyền VPN.")
     }
 
-    /// True when a connected VPN network uses gnirehtet's tun0 interface.
+    /// True when a connected VPN network uses gnirehtet's tun0 interface. With `user`, the network must also carry
+    /// that Android user's apps: a VPN belongs to one user, and the previous profile's tun0 can still be up after a switch.
     /// Android 10 prints `type: VPN …, state: CONNECTED/CONNECTED`; Android 12 prints `ni{VPN CONNECTED …}`.
-    static func isConnected(adb: URL, serial: String) async -> Bool {
+    static func isConnected(adb: URL, serial: String, user: Int? = nil) async -> Bool {
         guard let command = try? RunningCommand(adb, arguments: ["-s", serial, "shell", "dumpsys", "connectivity"]) else { return false }
         let output = await command.result(timeout: 10, outputLimit: 400_000).output
         return output.split(whereSeparator: \.isNewline).contains { line in
             line.contains("NetworkAgentInfo") && line.contains("InterfaceName: tun0")
                 && (line.contains("CONNECTED/CONNECTED") || line.contains("VPN CONNECTED"))
+                && user.map { carriesUser(String(line), user: $0) } != false
         }
+    }
+
+    /// Android gives each user 100000 uids, and a network lists the uid ranges it serves (`Uids: <{1000000-1099999}>`).
+    /// A line that lists none is taken as serving the user, as before.
+    static func carriesUser(_ line: String, user: Int) -> Bool {
+        guard let start = line.range(of: "Uids: <{"), let end = line[start.upperBound...].range(of: "}>") else { return true }
+        let low = user * 100_000, high = low + 99_999
+        for part in line[start.upperBound..<end.lowerBound].split(separator: ",") {
+            let bounds = part.split(separator: "-").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+            guard let first = bounds.first, let last = bounds.last else { continue }
+            if first <= high && last >= low { return true }
+        }
+        return false
     }
 
     /// The address websites see for the phone, read on the phone itself through the tunnel.
