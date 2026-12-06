@@ -63,6 +63,8 @@ enum ThreadsAutomation {
         var postConfirmed = false
         /// The posted comment's link, copied from Threads (Share > Link) after "Posted".
         var link: String?
+        /// The comment as it was typed.
+        var commentText: String?
     }
 
     private struct Interactions {
@@ -119,6 +121,7 @@ enum ThreadsAutomation {
         var result = Result(message: summary + (warning.map { " · " + $0 } ?? ""), hasIssue: warning != nil,
                             submitted: interactions.replies > 0)
         result.mayHavePosted = interactions.mayHavePosted
+        result.commentText = interactions.postedText
         if result.submitted {
             progress(DeviceProgress(message: "Đã bấm Đăng · đang về Trang chủ và làm mới"))
             do {
@@ -157,9 +160,12 @@ enum ThreadsAutomation {
                 }
                 result.feedReady = home.actionStatus == "home_ready"
                 if !result.feedReady {
-                    let confirmed = result.postConfirmed
+                    let kept = result
                     result = Result(message: summary + " · Chưa về được Trang chủ sau khi bấm Đăng.", hasIssue: true, submitted: true)
-                    result.postConfirmed = confirmed
+                    result.postConfirmed = kept.postConfirmed
+                    // The link was copied before the way Home failed: still this comment's.
+                    result.link = kept.link
+                    result.commentText = kept.commentText
                 }
             } catch is CancellationError { throw CancellationError() }
             catch {

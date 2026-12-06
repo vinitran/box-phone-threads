@@ -33,6 +33,8 @@ enum ThreadsKey {
             try EncryptedKey.decrypt(data, password: password)
         }.value
         unlocked = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The Telegram key for comment links uses the same password; opened in the background.
+        Task { await CommentNotifier.unlock(password: password) }
     }
 
     static func unlockFromStandardInput() throws {
@@ -42,6 +44,7 @@ enum ThreadsKey {
         let key = try EncryptedKey.decrypt(data, password: password)
         guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw EncryptedKey.Failure.invalidFile }
         unlocked = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        CommentNotifier.unlockNow(password: password)
     }
 
     /// `PhoneFarm --encrypt-threads-key [output]`: encrypts the key with a new password.

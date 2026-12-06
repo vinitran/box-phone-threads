@@ -73,6 +73,12 @@ else
     rm -f "$app/Contents/Resources/ai-key.enc.json"
     printf '%s\n' "Chưa có Resources/ai-key.enc.json; app sẽ không có khóa AI." >&2
 fi
+# Telegram key for comment links (CommentNotifier), encrypted with the same app password.
+if [[ -f Resources/notify-key.enc.json ]]; then
+    cp Resources/notify-key.enc.json "$app/Contents/Resources/notify-key.enc.json"
+else
+    rm -f "$app/Contents/Resources/notify-key.enc.json"
+fi
 # Sign with a stable identity so macOS Keychain keeps trusting the app across rebuilds.
 # Ad hoc signatures change on every build and lose access to the saved AI key.
 identity="${PHONE_FARM_SIGN_IDENTITY:-}"

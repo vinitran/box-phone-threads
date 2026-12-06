@@ -88,4 +88,8 @@ if [[ -f Resources/ai-key.enc.json ]]; then
 else
     printf '%s\n' "Chưa có Resources/ai-key.enc.json; bản Linux sẽ không có khóa AI." >&2
 fi
+# Telegram key for comment links (CommentNotifier), encrypted with the same app password.
+if [[ -f Resources/notify-key.enc.json ]]; then
+    cp Resources/notify-key.enc.json "$out/Resources/notify-key.enc.json"
+fi
 printf '\n%s\n' "$out"

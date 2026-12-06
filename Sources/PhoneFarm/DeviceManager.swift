@@ -919,7 +919,10 @@ final class DeviceManager: ObservableObject {
                                                                                completed: progress.completed, total: progress.total))
                 }
                 self.recordResult(device, runID: runID, message: prefix + result.message, hasIssue: result.hasIssue)
-                if let link = result.link { RunLog.info("[link] \(link)") }
+                if let link = result.link {
+                    RunLog.info("[link] \(link)")
+                    self.notifyComment(device, link: link, kind: kind.title, text: result.commentText)
+                }
                 return ThreadsLoop.Round(submitted: result.submitted, readyForNext: result.feedReady, message: result.message,
                                          retryable: !result.mayHavePosted, postConfirmed: result.postConfirmed)
             } catch {
@@ -1409,6 +1412,21 @@ extension DeviceManager {
         return [label, username == label ? "" : username].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
+    /// Sends a new comment's link to the Telegram topic (CommentNotifier), with the account, phone and profile
+    /// that posted it. Runs in the background; the task is returned so a terminal command can wait for it.
+    @discardableResult
+    func notifyComment(_ device: AndroidDevice, link: String, kind: String, text: String?, replyTo: String? = nil) -> Task<Void, Never>? {
+        let session = (try? ROMRuntime.shared.session(device.serial)) ?? nil
+        let profiles = romProfiles[device.id]
+        let profile = session.flatMap { session in profiles?.profiles.first { $0.id == session.profileID } } ?? profiles?.active
+        let account = session.flatMap { ThreadsAutomation.handle(fromLabel: romThreadsUsername(serial: device.serial, profileID: $0.profileID)) }
+            ?? ThreadsAutomation.linkAccount(link)
+        // Only the profile's name and user number: the hand-typed label is often the login e-mail.
+        let comment = CommentNotifier.Comment(kind: kind, link: link, account: account, phone: displayName(device),
+                                              profile: profile.map { "\($0.name) (\($0.userID))" }, replyTo: replyTo, text: text)
+        return CommentNotifier.send(comment, serial: device.serial)
+    }
+
     /// Replies to the post or reply a Threads link points to, from the profile on the phone now, and copies
     /// the new reply's link (see ThreadsComment.replyToLink).
     func replyToLink(_ device: AndroidDevice, link: String, text: String,
@@ -1416,8 +1434,13 @@ extension DeviceManager {
         let adb = try await launchThreads(device)
         let session = (try? ROMRuntime.shared.session(device.serial)) ?? nil
         let username = session.flatMap { ThreadsAutomation.handle(fromLabel: romThreadsUsername(serial: device.serial, profileID: $0.profileID)) }
-        return try await ThreadsComment.replyToLink(adb: adb, serial: device.serial, link: link, reply: text,
-                                                    ownUsername: username, progress: progress)
+        let reply = try await ThreadsComment.replyToLink(adb: adb, serial: device.serial, link: link, reply: text,
+                                                         ownUsername: username, progress: progress)
+        if let posted = reply.link {
+            await notifyComment(device, link: posted, kind: "Trả lời theo link", text: ThreadsComment.linkReplyText(text),
+                                replyTo: reply.target.author)?.value
+        }
+        return reply
     }
 
     /// One round of the comment flow on the profile in use, the same steps a loop round takes (feed, AI pick,
@@ -1437,8 +1460,11 @@ extension DeviceManager {
                 ownUsername = ThreadsAutomation.handle(fromLabel: account.label)
             }
         }
-        return try await ThreadsAutomation.run(adb: adb, serial: device.serial, key: key, prepareFeed: true, kind: kind,
-                                               deadline: nil, ownUsername: ownUsername, progress: progress)
+        let result = try await ThreadsAutomation.run(adb: adb, serial: device.serial, key: key, prepareFeed: true, kind: kind,
+                                                     deadline: nil, ownUsername: ownUsername, progress: progress)
+        // A terminal command exits right after: wait for the Telegram message.
+        if let link = result.link { await notifyComment(device, link: link, kind: kind.title, text: result.commentText)?.value }
+        return result
     }
 
     /// Reads the Threads account signed in on the phone's current profile (Profile tab, then back Home)
