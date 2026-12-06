@@ -126,6 +126,7 @@ enum USBProxyBridge {
         var port: Int
         if let state = readState(serial: serial, directory: directory), isListening(port: state.port), await isOurBridge(pid: state.pid) {
             port = state.port
+            ROMDebugLog.record(serial, "cầu USB: dùng lại cầu đang chạy (cổng \(port), pid \(state.pid))")
         } else {
             guard let python = python() else { throw BridgeError("Cần python3 để chạy cầu USB.") }
             guard let free = choosePort(taken: otherPorts(excluding: serial, directory: directory), first: firstPort, isFree: { !isListening(port: $0) }) else {
@@ -149,11 +150,43 @@ enum USBProxyBridge {
                 process.terminate()
                 throw BridgeError("Cầu USB không khởi động được. Xem \(log.path).")
             }
+            ROMDebugLog.record(serial, "cầu USB: đã khởi động cầu mới (cổng \(port), pid \(process.processIdentifier))")
             let state = State(serial: serial, pid: process.processIdentifier, port: port)
             try? JSONEncoder().encode(state).write(to: stateFile(serial: serial, directory: directory), options: .atomic)
         }
-        try await pointPhoneAtBridge(adb: adb, serial: serial, port: port)
+        do { try await pointPhoneAtBridge(adb: adb, serial: serial, port: port) }
+        catch {
+            ROMDebugLog.record(serial, "cầu USB: adb reverse lỗi · \(error.localizedDescription)")
+            throw error
+        }
+        ROMDebugLog.record(serial, "cầu USB: adb reverse tcp:\(phonePort) → tcp:\(port) đã nối")
         return port
+    }
+
+    /// What decides whether the cable's proxy path works, written to the debug log when a check fails:
+    /// the bridge (pid, port, listening, last lines of its log), the `adb reverse` mappings, and the phone's tun0 network.
+    static func recordEnvironment(adb: URL, serial: String, directory: URL = supportDirectory) async {
+        if let state = readState(serial: serial, directory: directory) {
+            let alive = await isOurBridge(pid: state.pid)
+            ROMDebugLog.record(serial, "môi trường: cầu USB pid \(state.pid) cổng \(state.port) · đang chạy=\(alive) · đang nghe=\(isListening(port: state.port))")
+        } else {
+            ROMDebugLog.record(serial, "môi trường: chưa có cầu USB cho máy này trên máy tính (không có file trạng thái)")
+        }
+        let bridgeLog = directory.appendingPathComponent("usb-bridge.log")
+        if let text = try? String(contentsOf: bridgeLog, encoding: .utf8) {
+            let tail = text.split(whereSeparator: \.isNewline).suffix(8).joined(separator: " | ")
+            ROMDebugLog.record(serial, "môi trường: usb-bridge.log cuối · \(tail.isEmpty ? "(trống)" : String(tail.suffix(1200)))")
+        }
+        if let command = try? RunningCommand(adb, arguments: ["-s", serial, "reverse", "--list"]) {
+            let result = await command.result(timeout: 10)
+            ROMDebugLog.record(serial, "môi trường: adb reverse --list · \(result.output.isEmpty ? "(trống)" : result.output)")
+        }
+        let tun = await USBTether.isConnected(adb: adb, serial: serial)
+        ROMDebugLog.record(serial, "môi trường: điện thoại có mạng tun0 đã kết nối=\(tun)")
+        if let command = try? RunningCommand(adb, arguments: ["-s", serial, "shell", "am", "get-current-user"]) {
+            let result = await command.result(timeout: 10)
+            ROMDebugLog.record(serial, "môi trường: user Android đang chạy · \(result.output)")
+        }
     }
 
     // MARK: A network for Android, carried by nothing

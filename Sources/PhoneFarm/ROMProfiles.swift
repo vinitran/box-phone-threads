@@ -102,7 +102,7 @@ struct ROMProxyConfiguration: Encodable, Sendable {
 }
 
 enum ROMError: LocalizedError, Equatable {
-    case unavailable, busy, resultUnknown, invalidResponse, invalidProxy, proxyRequired, proxyTestFailed, duplicateProxy, proxyAuthentication, failed, switchTimedOut, wrongProfile, notProtected, proxyUnreachable, proxyNotWorking(String)
+    case unavailable, busy, resultUnknown, invalidResponse, invalidProxy, proxyRequired, proxyTestFailed, duplicateProxy, proxyAuthentication, failed, switchTimedOut, wrongProfile, notProtected, notProtectedBecause(String), proxyUnreachable, proxyNotWorking(String)
     var errorDescription: String? {
         switch self {
         case .unavailable: return "Chưa kết nối được ROM Profiles API v1. Kiểm tra root và engine trên điện thoại."
@@ -118,6 +118,7 @@ enum ROMError: LocalizedError, Equatable {
         case .switchTimedOut: return "Điện thoại không chuyển hoặc dừng được người dùng Android kịp thời, nên engine đã lùi về profile cũ. Profile đã tạo vẫn còn. Làm mới rồi chọn lại profile; nếu vẫn lỗi, cài lại engine ROM Profiles bản mới nhất lên điện thoại."
         case .wrongProfile: return "Profile trên điện thoại đã thay đổi. Tác vụ đã dừng để tránh dùng nhầm tài khoản."
         case .notProtected: return "Chưa xác minh được proxy và chặn mạng giữa các profile. Thao tác Threads đang khóa."
+        case .notProtectedBecause(let reason): return "Chưa xác minh được proxy và chặn mạng giữa các profile (\(reason)). Thao tác Threads đang khóa."
         case .proxyNotWorking(let reason): return "Proxy này không dùng được: \(reason). Chưa lưu gì cho profile; kiểm tra lại proxy rồi thử lại."
         case .proxyUnreachable: return "Proxy của profile này không ra được internet (quá thời gian chờ hoặc bị lỗi). Chưa mở Threads cho profile này."
         }
@@ -141,6 +142,14 @@ struct ROMReply: Sendable {
     let data: Data
     func decode<T: Decodable>(_ type: T.Type) throws -> T { try JSONDecoder().decode(type, from: data) }
     var passed: Bool { (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["passed"] as? Bool == true }
+    /// The checks of a network.verify reply in one line, for the debug log (no body, no addresses but the egress IP).
+    var verifySummary: String {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return "không đọc được phản hồi" }
+        let report = object["report"] as? [String: Any] ?? [:]
+        func value(_ key: String) -> String { report[key].map { "\($0)" } ?? "-" }
+        let status = (report["httpResponse"] as? String)?.split(separator: "\r\n").first.map(String.init) ?? "-"
+        return "passed=\(object["passed"] as? Bool == true) dnsError=\(value("dnsError")) httpConnected=\((report["httpConnected"] as? Bool).map(String.init(describing:)) ?? "-") httpError=\(value("httpError")) http=\(status)"
+    }
     var egressIP: String? {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let report = object["report"] as? [String: Any], report["httpStatus"] as? Int == 200 else { return nil }
@@ -151,8 +160,11 @@ struct ROMReply: Sendable {
 struct ROMProfilesClient: Sendable {
     typealias Transport = @Sendable (Data, TimeInterval) async throws -> CommandResult
     private let transport: Transport
-    init(transport: @escaping Transport) { self.transport = transport }
+    /// Set for a real phone: every call is then written to the debug log (operation, result, time), never its content.
+    private let logSerial: String?
+    init(transport: @escaping Transport) { self.transport = transport; logSerial = nil }
     init(adb: URL, serial: String) {
+        logSerial = serial
         transport = { data, timeout in
             let command = try RunningCommand(adb, arguments: ["-s", serial, "shell", "su", "-c",
                 "'CLASSPATH=/data/adb/romprofiles/manager.apk /system/bin/app_process / vn.romprofiles.Backend rpc 0'"], input: data)
@@ -161,21 +173,31 @@ struct ROMProfilesClient: Sendable {
     }
     func call(_ request: ROMRequest, timeout: TimeInterval = 240, busyRetries: Int = 3) async throws -> ROMReply {
         let data = try JSONEncoder().encode(request)
+        let started = Date()
+        func note(_ outcome: String) {
+            guard let logSerial, request.operation != "profile.list" || outcome != "ok" else { return }
+            let user = request.userId.map { " user=\($0)" } ?? ""
+            ROMDebugLog.record(logSerial, "rpc \(request.operation)\(user) → \(outcome) (\(Int(Date().timeIntervalSince(started))) s)")
+        }
         for attempt in 0...busyRetries {
             try Task.checkCancellation()
             let result: CommandResult
             do { result = try await transport(data, timeout) }
-            catch { throw ROMError.resultUnknown }
+            catch { note("không chạy được lệnh trên điện thoại"); throw ROMError.resultUnknown }
             // A transport failure can happen after a mutation committed. Never retry it.
             struct Envelope: Decodable { let apiVersion: Int; let ok: Bool; let errorCode: String?; let error: String? }
             guard let envelope = try? JSONDecoder().decode(Envelope.self, from: result.data) else {
+                note("phản hồi không đọc được (mã thoát \(result.status), \(result.data.count) byte)")
                 throw result.status == 0 ? ROMError.invalidResponse : ROMError.resultUnknown
             }
-            guard envelope.apiVersion == 1 else { throw ROMError.invalidResponse }
+            guard envelope.apiVersion == 1 else { note("apiVersion \(envelope.apiVersion)"); throw ROMError.invalidResponse }
             if envelope.ok {
-                guard result.status == 0 else { throw ROMError.resultUnknown }
+                guard result.status == 0 else { note("ok nhưng mã thoát \(result.status)"); throw ROMError.resultUnknown }
+                note("ok")
                 return ROMReply(data: result.data)
             }
+            // The engine's own words are kept for the log only; the app shows fixed messages.
+            note("lỗi \(envelope.errorCode ?? "-"): \(String((envelope.error ?? "").prefix(160)))")
             if envelope.errorCode == "BUSY" {
                 guard attempt < busyRetries else { throw ROMError.busy }
                 try await Task.sleep(for: .seconds(1))

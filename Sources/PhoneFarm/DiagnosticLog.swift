@@ -78,12 +78,16 @@ enum DiagnosticLog {
     static func copyReport(device: String, message: String) {
         let version = AppResources.version
         let log = recent()
+        let romLog = ROMDebugLog.recent(within: ROMDebugLog.phoneRetention)
         let report = """
             Phone Farm \(version) · \(device)
             Thông báo trên thẻ: \(message)
             File log: \(file.path)
 
             \(log.isEmpty ? "(Chưa có lỗi ADB hoặc lần AI bị loại nào được ghi lại.)" : log)
+
+            --- Các bước xử lý profile / proxy / cầu USB (30 phút gần nhất, \(ROMDebugLog.file.path); bản sao trên điện thoại: \(ROMDebugLog.phoneFile)) ---
+            \(romLog.isEmpty ? "(Chưa có thao tác profile nào trong 30 phút qua.)" : romLog)
             """
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(report, forType: .string)

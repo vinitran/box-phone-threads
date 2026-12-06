@@ -1177,21 +1177,48 @@ extension DeviceManager {
     }
 
     private func verifyROMNetwork(_ device: AndroidDevice, client: ROMProfilesClient) async throws {
+        ROMDebugLog.record(device.serial, "verify: bắt đầu")
+        do {
+            try await verifyROMNetworkSteps(device, client: client)
+            ROMDebugLog.record(device.serial, "verify: ĐẠT")
+        } catch {
+            ROMDebugLog.record(device.serial, "verify: TRƯỢT · \(RunLog.caseName(error)) · \(error.localizedDescription)")
+            if let adb = ToolPaths.adb() { await USBProxyBridge.recordEnvironment(adb: adb, serial: device.serial) }
+            throw error
+        }
+    }
+
+    private func verifyROMNetworkSteps(_ device: AndroidDevice, client: ROMProfilesClient) async throws {
+        let serial = device.serial
         let list = try await client.list()
         romProfiles[device.id] = list
-        guard let active = list.active, active.proxy?.enforced == true,
-              list.networkGuard?.protects(active.userID) == true else { throw ROMError.notProtected }
+        let guardState = list.networkGuard
+        ROMDebugLog.record(serial, "verify: danh sách · active=user \(list.activeUser) proxy=\(list.active?.proxy?.address ?? "-") transport=\(list.active?.proxy?.transport ?? "-") routing=\(list.active?.proxy?.routing ?? "-") · guard mode=\(guardState?.mode ?? "-") protectedUser=\(guardState?.protectedUserId.map(String.init) ?? "-") required=\(guardState?.required.map(String.init(describing:)) ?? "-") engineRunning=\(guardState?.engineRunning.map(String.init(describing:)) ?? "-") ipv4=\(guardState?.ipv4Guard.map(String.init(describing:)) ?? "-") ipv6=\(guardState?.ipv6Guard.map(String.init(describing:)) ?? "-") tcpDns=\(guardState?.tcpDnsRedirect.map(String.init(describing:)) ?? "-") inactiveUserApps=\(guardState?.inactiveUserApps ?? "-")")
+        guard let active = list.active else { throw ROMError.notProtectedBecause("không thấy profile đang chạy") }
+        guard active.proxy?.enforced == true else { throw ROMError.notProtectedBecause("profile đang chạy chưa bật proxy bắt buộc") }
+        guard guardState?.protects(active.userID) == true else {
+            throw ROMError.notProtectedBecause("guard mạng chưa bảo vệ user \(active.userID): đang bảo vệ user \(guardState?.protectedUserId.map(String.init) ?? "không ai"), engine \(guardState?.engineRunning == true ? "chạy" : "không chạy")")
+        }
         // USB-only means the guard lets nothing but loopback out; any other mode would let the phone reach the proxy itself.
-        if active.usesUSB { guard list.networkGuard?.mode == "usb" else { throw ROMError.notProtected } }
+        if active.usesUSB {
+            guard guardState?.mode == "usb" else { throw ROMError.notProtectedBecause("guard đang ở chế độ \(guardState?.mode ?? "?"), không phải chế độ USB") }
+        }
         if active.usesUSB, let adb = ToolPaths.adb() {
             // Apps need a connected network to open any socket; the cable provides one that carries nothing.
-            try await USBProxyBridge.ensureNetwork(adb: adb, serial: device.serial, user: active.userID)
+            do { try await USBProxyBridge.ensureNetwork(adb: adb, serial: serial, user: active.userID) }
+            catch {
+                ROMDebugLog.record(serial, "verify: mạng USB (tun0) lỗi · \(error.localizedDescription)")
+                throw error
+            }
+            ROMDebugLog.record(serial, "verify: mạng USB (tun0) sẵn sàng")
         }
         let ip: String
         do {
             let verified = try await client.call(ROMRequest(operation: "network.verify", userId: active.userID), timeout: 90)
-            guard verified.passed else { throw ROMError.notProtected }
+            ROMDebugLog.record(serial, "verify: network.verify · \(verified.verifySummary)")
+            guard verified.passed else { throw ROMError.notProtectedBecause("kiểm tra mạng của profile thất bại: \(verified.verifySummary)") }
             let egress = try await client.call(ROMRequest(operation: "proxy.egress", userId: active.userID), timeout: 60)
+            ROMDebugLog.record(serial, "verify: proxy.egress · ip=\(egress.egressIP ?? "không đọc được")")
             guard let egressIP = egress.egressIP else { throw ROMError.proxyUnreachable }
             ip = egressIP
         } catch ROMError.resultUnknown, ROMError.invalidResponse {
@@ -1221,8 +1248,12 @@ extension DeviceManager {
         ROMRuntime.shared.set(device.serial, managed: true, session: nil)
         romErrors.removeValue(forKey: device.id)
         reportActivity(device, progress: DeviceProgress(message: "Đang xử lý profile · giữ kết nối USB"))
-        defer { romBusy.remove(device.id) }
+        defer {
+            romBusy.remove(device.id)
+            ROMDebugLog.mirrorLater(adb: adb, serial: device.serial)
+        }
         let client = ROMProfilesClient(adb: adb, serial: device.serial)
+        ROMDebugLog.record(device.serial, "thao tác \(request.operation) bắt đầu · user=\(request.userId.map(String.init) ?? "-") proxy=\(request.proxy.map { "\($0.host):\($0.port) \($0.transport)" } ?? "-") · Phone Farm \(AppResources.version)")
         do {
             // Check the selected user still exists, and refuse sharing an upstream with another profile.
             let before = try await client.list()
@@ -1274,6 +1305,7 @@ extension DeviceManager {
                 reportActivity(device, progress: DeviceProgress(message: "Đang dựng cầu USB trên máy tính"))
                 try await USBProxyBridge.ensure(adb: adb, serial: device.serial)
             }
+            ROMDebugLog.record(device.serial, "thao tác \(request.operation): gửi cho engine (cầu USB=\(needsBridge))")
             _ = try await client.call(mutation, timeout: 600)
             romProfiles[device.id] = try await client.list()
             if request.operation == "profile.delete" {
@@ -1293,7 +1325,9 @@ extension DeviceManager {
             try await verifyROMNetwork(device, client: client)
             await refreshInstalledApps(device)
             reportActivity(device, progress: DeviceProgress(message: "Profile đã sẵn sàng · proxy và chặn mạng đã xác minh"))
+            ROMDebugLog.record(device.serial, "thao tác \(request.operation) xong")
         } catch {
+            ROMDebugLog.record(device.serial, "thao tác \(request.operation) LỖI · \(RunLog.caseName(error)) · \(error.localizedDescription)")
             if error as? ROMError == .resultUnknown || error as? ROMError == .invalidResponse { romNeedsReconcile.insert(device.id) }
             // Reading state is safe, including after a timeout; never repeat the mutation.
             romProfiles[device.id] = try? await client.list()
@@ -1316,6 +1350,9 @@ extension DeviceManager {
                     let previous = romProfiles[device.id]?.active
                     romProfiles[device.id] = list
                     if previous != list.active || list.networkGuard?.protects(list.activeUser) != true {
+                        let guardState = list.networkGuard
+                        ROMDebugLog.record(device.serial, "poll: dừng Threads · profile đổi=\(previous != list.active) active=user \(list.activeUser) guard mode=\(guardState?.mode ?? "-") protectedUser=\(guardState?.protectedUserId.map(String.init) ?? "-") engineRunning=\(guardState?.engineRunning.map(String.init(describing:)) ?? "-")")
+                        ROMDebugLog.mirrorLater(adb: adb, serial: device.serial)
                         romVerified.remove(device.id)
                         ROMRuntime.shared.set(device.serial, managed: true, session: nil)
                         stopThreadsByID(device.id)
@@ -1525,7 +1562,7 @@ extension DeviceManager {
     static func failureScope(_ error: Error) -> ROMProfileSchedule.FailureScope {
         if error is ProfileNotReady || error is ProfileProxyDown { return .profile }
         switch error as? ROMError {
-        case .invalidProxy, .proxyRequired, .proxyTestFailed, .duplicateProxy, .proxyAuthentication, .notProtected, .proxyUnreachable:
+        case .invalidProxy, .proxyRequired, .proxyTestFailed, .duplicateProxy, .proxyAuthentication, .notProtected, .notProtectedBecause, .proxyUnreachable:
             return .profile
         default: return .device
         }

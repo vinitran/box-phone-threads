@@ -1,0 +1,42 @@
+import XCTest
+@testable import PhoneFarm
+
+final class ROMDebugLogTests: XCTestCase {
+    func testLinesOlderThanTheRetentionAreDropped() {
+        let now = Date()
+        let old = ROMDebugLog.format(serial: "S", message: "cũ", at: now.addingTimeInterval(-31 * 60))
+        let fresh = ROMDebugLog.format(serial: "S", message: "mới", at: now.addingTimeInterval(-5 * 60))
+        XCTAssertEqual(ROMDebugLog.prune([old, fresh], now: now, keeping: ROMDebugLog.phoneRetention), [fresh])
+        XCTAssertEqual(ROMDebugLog.prune([old, fresh], now: now, keeping: ROMDebugLog.computerRetention), [old, fresh])
+    }
+
+    func testAMessageWithLineBreaksStaysOneLine() {
+        let line = ROMDebugLog.format(serial: "S", message: "a\nb\n\n c ", at: Date())
+        XCTAssertFalse(line.contains("\n"))
+        XCTAssertTrue(line.hasSuffix("[S] a ⏎ b ⏎ c"))
+    }
+
+    func testTheTimeOfALineCanBeReadBack() throws {
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let line = ROMDebugLog.format(serial: "S", message: "x", at: date)
+        XCTAssertEqual(try XCTUnwrap(ROMDebugLog.time(of: line)).timeIntervalSince1970, date.timeIntervalSince1970, accuracy: 1)
+    }
+
+    @MainActor func testTheReasonIsPartOfTheLockedMessage() {
+        let error = ROMError.notProtectedBecause("guard đang ở chế độ proxy, không phải chế độ USB")
+        XCTAssertTrue(error.localizedDescription.contains("chế độ proxy"))
+        XCTAssertTrue(error.localizedDescription.contains("Thao tác Threads đang khóa"))
+        XCTAssertEqual(DeviceManager.failureScope(error), .profile)
+    }
+
+    func testTheVerifySummaryShowsWhichCheckFailed() {
+        let reply = ROMReply(data: Data(#"{"ok":true,"passed":false,"report":{"dnsError":7,"httpConnected":false,"httpError":113}}"#.utf8))
+        XCTAssertEqual(reply.verifySummary, "passed=false dnsError=7 httpConnected=false httpError=113 http=-")
+    }
+
+    func testThePhoneScriptDeletesOnlyThePhoneLog() {
+        XCTAssertTrue(ROMDebugLog.reaperScript.contains("-mmin +30"))
+        XCTAssertTrue(ROMDebugLog.reaperScript.contains(ROMDebugLog.phoneFile))
+        XCTAssertFalse(ROMDebugLog.reaperScript.contains("rm -rf"))
+    }
+}
