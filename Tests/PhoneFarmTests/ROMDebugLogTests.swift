@@ -56,3 +56,26 @@ final class USBTetherUserTests: XCTestCase {
         XCTAssertTrue(USBTether.carriesUser("NetworkAgentInfo{ VPN CONNECTED InterfaceName: tun0 }", user: 13))
     }
 }
+
+final class ROMEngineUpdaterTests: XCTestCase {
+    func testOnlyAPhoneThatIsBehindIsUpdated() {
+        XCTAssertTrue(ROMEngineUpdater.needsUpdate(phoneRevision: nil, bundledRevision: 3))
+        XCTAssertTrue(ROMEngineUpdater.needsUpdate(phoneRevision: 2, bundledRevision: 3))
+        XCTAssertFalse(ROMEngineUpdater.needsUpdate(phoneRevision: 3, bundledRevision: 3))
+        XCTAssertFalse(ROMEngineUpdater.needsUpdate(phoneRevision: 9, bundledRevision: 3))
+    }
+
+    func testTheRevisionFileIsReadFromTheLastLine() {
+        XCTAssertEqual(ROMEngineUpdater.parseRevision("3\n\n"), 3)
+        XCTAssertNil(ROMEngineUpdater.parseRevision("\n"))
+        XCTAssertNil(ROMEngineUpdater.parseRevision("cat: No such file\n"))
+    }
+
+    func testTheInstallKeepsTheOldFileAndRenamesTheNewOneIntoPlace() {
+        let command = ROMEngineUpdater.installCommand(stagedAt: "/data/local/tmp/x.apk", revision: 3)
+        XCTAssertTrue(command.contains("manager.apk.bak-app"))
+        XCTAssertTrue(command.contains("mv /data/adb/romprofiles/manager.apk.new /data/adb/romprofiles/manager.apk"))
+        XCTAssertTrue(command.contains("echo 3 > /data/adb/romprofiles/engine-revision"))
+        XCTAssertFalse(command.contains("rm -rf"))
+    }
+}

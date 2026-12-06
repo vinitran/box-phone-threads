@@ -1158,6 +1158,7 @@ extension DeviceManager {
         romVerified.remove(device.id)
         defer { romBusy.remove(device.id) }
         do {
+            await ROMEngineUpdater.updateIfNeeded(adb: adb, serial: device.serial)
             let client = ROMProfilesClient(adb: adb, serial: device.serial)
             romProfiles[device.id] = try await client.list()
             if romProfiles[device.id]?.active?.usesUSB == true { try await USBProxyBridge.ensure(adb: adb, serial: device.serial) }
@@ -1260,6 +1261,7 @@ extension DeviceManager {
             ROMDebugLog.mirrorLater(adb: adb, serial: device.serial)
         }
         let client = ROMProfilesClient(adb: adb, serial: device.serial)
+        await ROMEngineUpdater.updateIfNeeded(adb: adb, serial: device.serial)
         ROMDebugLog.record(device.serial, "thao tác \(request.operation) bắt đầu · user=\(request.userId.map(String.init) ?? "-") proxy=\(request.proxy.map { "\($0.host):\($0.port) \($0.transport)" } ?? "-") · Phone Farm \(AppResources.version)")
         do {
             // Check the selected user still exists, and refuse sharing an upstream with another profile.

@@ -66,6 +66,7 @@ fi
 ditto Resources/ThreadsDefaults "$app/Contents/Resources/ThreadsDefaults"
 cp Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 cp Resources/usb_proxy_bridge.py "$app/Contents/Resources/usb_proxy_bridge.py"
+cp Resources/rom-profiles-engine.apk "$app/Contents/Resources/rom-profiles-engine.apk"
 if [[ -f Resources/ai-key.enc.json ]]; then
     cp Resources/ai-key.enc.json "$app/Contents/Resources/ai-key.enc.json"
 else

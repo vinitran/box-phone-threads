@@ -82,6 +82,7 @@ fi
 cp Resources/gnirehtet/gnirehtet.apk Resources/gnirehtet/LICENSE "$out/Resources/gnirehtet/"
 cp -R Resources/ThreadsDefaults "$out/Resources/ThreadsDefaults"
 cp Resources/usb_proxy_bridge.py "$out/Resources/usb_proxy_bridge.py"
+cp Resources/rom-profiles-engine.apk "$out/Resources/rom-profiles-engine.apk"
 if [[ -f Resources/ai-key.enc.json ]]; then
     cp Resources/ai-key.enc.json "$out/Resources/ai-key.enc.json"
 else
