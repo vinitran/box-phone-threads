@@ -152,7 +152,7 @@ struct ROMProfilesSheet: View {
                     }
                     HStack {
                         Button(selected.userID == list?.activeUser ? "Đang dùng" : "Chuyển sang profile này") {
-                            execute(ROMRequest(operation: "profile.activate", userId: selected.userID, backupCurrent: true))
+                            execute(ROMRequest(operation: "profile.activate", userId: selected.userID, backupCurrent: false))
                         }.buttonStyle(.borderedProminent).disabled(!canMutate || selected.userID == list?.activeUser || selected.proxy?.enforced != true)
                         Button("Sao lưu") { execute(ROMRequest(operation: "profile.backup", userId: selected.userID)) }.disabled(!canMutate)
                         Button("Xoá…", role: .destructive) { deleteUser = ""; deleteTarget = selected }

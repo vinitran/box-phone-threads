@@ -1642,7 +1642,7 @@ extension DeviceManager {
                 try await USBProxyBridge.ensure(adb: adb, serial: device.serial)
             }
             if before.active?.id != target.id {
-                _ = try await client.call(ROMRequest(operation: "profile.activate", userId: target.userID, backupCurrent: true,
+                _ = try await client.call(ROMRequest(operation: "profile.activate", userId: target.userID, backupCurrent: false,
                                                     expectedProfileId: target.id), timeout: 600)
             }
             try await verifyROMNetwork(device, client: client)

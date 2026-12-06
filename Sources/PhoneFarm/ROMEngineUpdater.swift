@@ -10,7 +10,7 @@ import Foundation
 /// runs after it as well and the phone ends up on the bundled one.
 enum ROMEngineUpdater {
     /// Raise this whenever `Resources/rom-profiles-engine.apk` changes.
-    static let bundledRevision = 3
+    static let bundledRevision = 4
     static let phoneDirectory = "/data/adb/romprofiles"
     static let phoneRevisionFile = phoneDirectory + "/engine-revision"
 

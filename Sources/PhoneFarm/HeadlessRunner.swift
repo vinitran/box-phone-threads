@@ -171,7 +171,7 @@ enum HeadlessRunner {
                 let request: ROMRequest
                 switch change {
                 case .switchTo(let user):
-                    request = ROMRequest(operation: "profile.activate", userId: user, backupCurrent: true)
+                    request = ROMRequest(operation: "profile.activate", userId: user, backupCurrent: false)
                 case .create(let name, _):
                     request = ROMRequest(operation: "profile.create", proxy: proxy, name: name?.isEmpty == false ? name : nil)
                 case .delete(let user, let profileID):
