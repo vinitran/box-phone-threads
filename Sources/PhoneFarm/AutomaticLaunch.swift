@@ -130,12 +130,14 @@ enum AutomaticLaunch {
             RunLog.info("[launch] bắt đầu chạy \(turns ?? "theo ca nghỉ") · users \(request.users) · mỗi profile tối đa \(ThreadsLoop.Policy.rotation.maxComments ?? 0) bình luận và \(ThreadsLoop.Policy.duration(ThreadsLoop.Policy.rotation.maxBrowseSeconds ?? 0)) lướt trong \(ThreadsLoop.Policy.rotation.windowLabel), chạm thì nghỉ \(ThreadsLoop.Policy.rotation.restLabel)")
             // Remain observable and keep device polling alive even while the Mac's screen is locked.
             var beats = 0
-            while let device = manager.devices.first(where: { $0.serial == request.serial }), manager.runningThreads.contains(device.id) {
+            // Keyed by serial (the device id), not the device list: a USB drop briefly removes the phone from it,
+            // and the run then rests and starts again by itself (DeviceManager.resumeRotation).
+            while manager.runningThreads.contains(request.serial) {
                 status("running", request: request, manager: manager)
                 // A heartbeat every 5 minutes: descriptor count (a leak shows long before the limit) and the card.
                 if beats % 60 == 0 {
-                    RunLog.info("[heartbeat] fds \(RunLog.openFiles.map(String.init) ?? "?") · user \(manager.romProfiles[device.id]?.activeUser ?? -1) · "
-                                + (manager.activities[device.id]?.progress.message ?? ""))
+                    RunLog.info("[heartbeat] fds \(RunLog.openFiles.map(String.init) ?? "?") · user \(manager.romProfiles[request.serial]?.activeUser ?? -1) · "
+                                + (manager.activities[request.serial]?.progress.message ?? ""))
                 }
                 beats += 1
                 try await Task.sleep(for: .seconds(5))

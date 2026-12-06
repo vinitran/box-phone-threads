@@ -88,6 +88,11 @@ final class DeviceManager: ObservableObject {
     private var threadsSessions: [String: ROMSession] = [:]
     private var threadsTasks: [String: Task<Void, Never>] = [:]
     private var photoCleanupTasks: [String: Task<Void, Never>] = [:]
+    /// Why the app itself stopped a device's run (USB gone, profile changed…), as opposed to the Stop button.
+    private var autoStopReasons: [String: String] = [:]
+    /// Rotation runs waiting to start again after such a stop or an error, and how many times in a row.
+    private var waitingToResume: Set<String> = []
+    private var rotationResumeAttempts: [String: Int] = [:]
 
     init() {
         switch PhoneFarmStore.shared {
@@ -449,7 +454,7 @@ final class DeviceManager: ObservableObject {
         for id in romDevices where !ready.contains(id) {
             romVerified.remove(id)
             ROMRuntime.shared.set(id, managed: true, session: nil)
-            stopThreadsByID(id)
+            stopThreadsByID(id, reason: "Điện thoại mất kết nối USB")
         }
         for id in relays.keys where !ready.contains(id) {
             relays.removeValue(forKey: id)?.stop()
@@ -656,6 +661,9 @@ final class DeviceManager: ObservableObject {
     /// Stops the cycle and closes Threads on the phone completely (force-stop).
     func stopThreads(_ device: AndroidDevice) {
         guard stoppingThreads.insert(device.id).inserted else { return }
+        // Stop pressed by hand: no automatic restart.
+        autoStopReasons.removeValue(forKey: device.id)
+        rotationResumeAttempts.removeValue(forKey: device.id)
         let task = threadsTasks[device.id]
         let expectedUser = threadsSessions[device.id]?.userID
         task?.cancel()
@@ -724,6 +732,7 @@ final class DeviceManager: ObservableObject {
 
     private func finishThreadsTask(_ device: AndroidDevice) {
         threadsTasks.removeValue(forKey: device.id)
+        autoStopReasons.removeValue(forKey: device.id)
         threadsSessions.removeValue(forKey: device.id)
         runningThreads.remove(device.id)
         nextThreadsRun.removeValue(forKey: device.id)
@@ -1125,8 +1134,12 @@ extension DeviceManager {
             && !updatingProfile.contains(device.id) && !manualDevices.contains(device.id)
     }
 
-    private func stopThreadsByID(_ id: String) {
-        threadsTasks[id]?.cancel()
+    /// Stops a run because of the phone's state, not the Stop button; a rotation run rests and starts again.
+    /// A rotation already waiting to restart keeps waiting (it checks the phone itself before it starts).
+    private func stopThreadsByID(_ id: String, reason: String) {
+        guard let task = threadsTasks[id], !waitingToResume.contains(id) else { return }
+        if autoStopReasons[id] == nil { autoStopReasons[id] = reason }
+        task.cancel()
     }
 
     private func detectROMProfiles(_ device: AndroidDevice) async {
@@ -1368,7 +1381,8 @@ extension DeviceManager {
                         ROMDebugLog.mirrorLater(adb: adb, serial: device.serial)
                         romVerified.remove(device.id)
                         ROMRuntime.shared.set(device.serial, managed: true, session: nil)
-                        stopThreadsByID(device.id)
+                        stopThreadsByID(device.id, reason: previous != list.active ? "Profile trên điện thoại đã đổi"
+                                                                                   : "Chặn mạng của profile chưa bật")
                         romErrors[device.id] = ROMError.wrongProfile.localizedDescription
                     }
                 } catch {
@@ -1380,7 +1394,7 @@ extension DeviceManager {
                     guard romPollFailures[device.id, default: 0] >= Self.pollFailuresBeforeStop else { return }
                     romVerified.remove(device.id)
                     ROMRuntime.shared.set(device.serial, managed: true, session: nil)
-                    stopThreadsByID(device.id)
+                    stopThreadsByID(device.id, reason: "Không đọc được trạng thái profile 3 lần liền")
                     romErrors[device.id] = error.localizedDescription
                 }
             }
@@ -1506,7 +1520,15 @@ extension DeviceManager {
         guard runningThreads.insert(device.id).inserted else { return }
         activities[device.id] = Activity(progress: DeviceProgress(message: "Đang chuẩn bị chạy luân phiên profile"), startedAt: Date())
         threadsTasks[device.id] = Task {
-            defer { finishThreadsTask(device) }
+            let startedAt = Date()
+            var resumeReason: String?
+            defer {
+                finishThreadsTask(device)
+                if let reason = resumeReason {
+                    resumeRotation(device, profileIDs: profileIDs, mode: mode, turns: turns, reason: reason,
+                                   ranFor: Date().timeIntervalSince(startedAt))
+                }
+            }
             // Every wait of this run, between comments and between turns, is spent scrolling the feed.
             let browsing = BrowseSession()
             // Profiles whose Threads account this run has read (someone may have logged another account in).
@@ -1604,12 +1626,80 @@ extension DeviceManager {
                     turns: mode == .turns ? turns : nil,
                     policy: .rotation, browse: browseBetweenTurns)
             } catch {
+                let automatic = autoStopReasons.removeValue(forKey: device.id)
                 let closed = await Task.detached { @MainActor in
                     await self.forceStopThreads(device, expectedUser: self.romProfiles[device.id]?.activeUser)
                 }.value
-                let message = Task.isCancelled ? "Đã dừng chạy luân phiên profile." : error.localizedDescription
-                updateThreadsActivity(device, progress: DeviceProgress(message: message + (closed ? "" : " Chưa đóng được Threads.")),
-                                      hasIssue: !Task.isCancelled || !closed)
+                let notClosed = closed ? "" : " Chưa đóng được Threads."
+                if let reason = automatic ?? (Task.isCancelled ? nil : Self.resumableFailure(error)) {
+                    // Not the Stop button: rest, then start the rotation again (see resumeRotation).
+                    resumeReason = reason
+                    updateThreadsActivity(device, progress: DeviceProgress(message: reason + "." + notClosed), hasIssue: true)
+                } else {
+                    let message = Task.isCancelled ? "Đã dừng chạy luân phiên profile." : error.localizedDescription
+                    updateThreadsActivity(device, progress: DeviceProgress(message: message + notClosed),
+                                          hasIssue: !Task.isCancelled || !closed)
+                }
+            }
+        }
+    }
+
+    /// The error of a stopped rotation as a reason to start it again, or nil when a restart cannot help
+    /// (every profile locked, the selection no longer valid).
+    static func resumableFailure(_ error: Error) -> String? {
+        if error is CancellationError || error is ROMProfileAlternation.AllDisabled || error is ROMProfileAlternation.SelectionError
+            || { if case .invalidSelection? = error as? ROMProfileRotation.RotationError { return true } else { return false } }() { return nil }
+        return error.localizedDescription
+    }
+
+    /// Rest before restart number `attempt` in a row: 1, 2, 5, then 10 and at most 15 minutes.
+    nonisolated static func resumeDelay(attempt: Int) -> TimeInterval {
+        let delays: [TimeInterval] = [60, 120, 300, 600]
+        return attempt >= 1 && attempt <= delays.count ? delays[attempt - 1] : 900
+    }
+
+    /// Starts a rotation again after the app stopped it (USB gone, profile changed…) or it failed. The card
+    /// stays "running" meanwhile, so Stop cancels the wait. Profiles locked for errors stay locked.
+    private func resumeRotation(_ device: AndroidDevice, profileIDs: Set<String>, mode: ROMProfileRotation.Mode,
+                                turns: ROMProfileRotation.TurnLength, reason: String, ranFor: TimeInterval) {
+        guard threadsTasks[device.id] == nil, !runningThreads.contains(device.id) else { return }
+        // A run that lasted 30 minutes worked: count the rests from the start again.
+        let attempt = ranFor >= 1_800 ? 1 : rotationResumeAttempts[device.id, default: 0] + 1
+        rotationResumeAttempts[device.id] = attempt
+        let delay = Self.resumeDelay(attempt: attempt)
+        let wakeAt = Date().addingTimeInterval(delay)
+        RunLog.info("[resume] \(device.serial): \(reason) · chạy lại luân phiên sau \(Int(delay)) giây (lần \(attempt))")
+        ROMDebugLog.record(device.serial, "luân phiên dừng: \(reason) · nghỉ \(Int(delay / 60)) phút rồi chạy lại (lần \(attempt))")
+        runningThreads.insert(device.id)
+        waitingToResume.insert(device.id)
+        nextThreadsRun[device.id] = wakeAt
+        updateThreadsActivity(device, progress: DeviceProgress(message: "\(reason) · nghỉ \(Int(delay / 60)) phút rồi chạy lại luân phiên"),
+                              hasIssue: true)
+        threadsTasks[device.id] = Task {
+            var restart: AndroidDevice?
+            defer {
+                waitingToResume.remove(device.id)
+                finishThreadsTask(device)
+                if let restart {
+                    runRotatingThreads(restart, profileIDs: profileIDs, mode: mode, resetHealth: false, turns: turns)
+                    if !runningThreads.contains(device.id) {
+                        updateThreadsActivity(restart, progress: DeviceProgress(message: "Chưa chạy lại được luân phiên profile."), hasIssue: true)
+                    }
+                }
+            }
+            guard (try? await Task.sleep(for: .seconds(delay))) != nil else { return }
+            // The phone must be back, its profiles read and nothing else running on it.
+            while !Task.isCancelled {
+                if let current = devices.first(where: { $0.id == device.id }), current.isReady, romDevices.contains(device.id),
+                   !romNeedsReconcile.contains(device.id), romProfiles[device.id] != nil, !romBusy.contains(device.id),
+                   !romChecking.contains(device.id), !stoppingThreads.contains(device.id), !installingAPK.contains(device.id),
+                   !updatingProfile.contains(device.id), !manualDevices.contains(device.id) {
+                    restart = current
+                    return
+                }
+                updateThreadsActivity(device, progress: DeviceProgress(message: "\(reason) · chờ điện thoại sẵn sàng để chạy lại luân phiên"),
+                                      hasIssue: true)
+                guard (try? await Task.sleep(for: .seconds(15))) != nil else { return }
             }
         }
     }
