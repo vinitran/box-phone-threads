@@ -166,6 +166,9 @@ struct ROMProfilesClient: Sendable {
     init(adb: URL, serial: String) {
         logSerial = serial
         transport = { data, timeout in
+            if let operation = ROMDetachedRPC.operation(of: data), ROMDetachedRPC.isDetached(operation: operation) {
+                return await ROMDetachedRPC.run(adb: adb, serial: serial, data: data, timeout: timeout)
+            }
             let command = try RunningCommand(adb, arguments: ["-s", serial, "shell", "su", "-c",
                 "'CLASSPATH=/data/adb/romprofiles/manager.apk /system/bin/app_process / vn.romprofiles.Backend rpc 0'"], input: data)
             return await command.result(timeout: timeout, outputLimit: 2_000_000)

@@ -185,7 +185,7 @@ enum USBProxyBridge {
         ROMDebugLog.record(serial, "môi trường: điện thoại có mạng tun0 đã kết nối=\(tun)")
         if let command = try? RunningCommand(adb, arguments: ["-s", serial, "shell", "dumpsys", "connectivity"]) {
             let output = await command.result(timeout: 10, outputLimit: 400_000).output
-            let vpn = output.split(whereSeparator: \.isNewline).filter { $0.contains("NetworkAgentInfo{") && $0.contains("tun0") }
+            let vpn = output.split(whereSeparator: \.isNewline).filter { $0.contains("NetworkAgentInfo{") && $0.contains("InterfaceName: tun") }
                 .map { line -> String in
                     let uids = line.range(of: "Uids: <").map { String(line[$0.lowerBound...].prefix(70)) } ?? "không có Uids"
                     return (line.contains("CONNECTED/CONNECTED") ? "CONNECTED" : "chưa CONNECTED") + " " + uids

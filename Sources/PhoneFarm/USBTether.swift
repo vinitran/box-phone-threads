@@ -169,17 +169,24 @@ enum USBTether {
         throw TetherError("VPN trên điện thoại chưa bật. Mở khóa điện thoại và bấm OK nếu Android hỏi quyền VPN.")
     }
 
-    /// True when a connected VPN network uses gnirehtet's tun0 interface. With `user`, the network must also carry
+    /// True when a connected VPN network uses a tunnel (tun*) interface. With `user`, the network must also carry
     /// that Android user's apps: a VPN belongs to one user, and the previous profile's tun0 can still be up after a switch.
     /// Android 10 prints `type: VPN …, state: CONNECTED/CONNECTED`; Android 12 prints `ni{VPN CONNECTED …}`.
     static func isConnected(adb: URL, serial: String, user: Int? = nil) async -> Bool {
         guard let command = try? RunningCommand(adb, arguments: ["-s", serial, "shell", "dumpsys", "connectivity"]) else { return false }
         let output = await command.result(timeout: 10, outputLimit: 400_000).output
-        return output.split(whereSeparator: \.isNewline).contains { line in
-            line.contains("NetworkAgentInfo") && line.contains("InterfaceName: tun0")
-                && (line.contains("CONNECTED/CONNECTED") || line.contains("VPN CONNECTED"))
-                && user.map { carriesUser(String(line), user: $0) } != false
-        }
+        return output.split(whereSeparator: \.isNewline).contains { isTunnelLine(String($0), user: user) }
+    }
+
+    /// One `dumpsys connectivity` line: a connected VPN network on a tunnel interface. Android names the interfaces
+    /// in the order they come up (tun0, tun1, tun2…), and every profile user has its own VPN, so a profile whose
+    /// tunnel started after another's is on tun1 or tun2; only tun0 was accepted before and such a profile looked
+    /// as if it had no network ("Mạng USB trên điện thoại chưa bật").
+    static func isTunnelLine(_ line: String, user: Int? = nil) -> Bool {
+        line.contains("NetworkAgentInfo")
+            && line.range(of: #"InterfaceName: tun\d+"#, options: .regularExpression) != nil
+            && (line.contains("CONNECTED/CONNECTED") || line.contains("VPN CONNECTED"))
+            && user.map { carriesUser(line, user: $0) } != false
     }
 
     /// Android gives each user 100000 uids, and a network lists the uid ranges it serves (`Uids: <{1000000-1099999}>`).
