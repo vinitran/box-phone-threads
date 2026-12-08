@@ -8,6 +8,8 @@ struct DeviceIdentity: Codable, Equatable {
     var number: Int?
     /// Proxy line in the same format as the Proxy window: host:port or host:port:user:pass.
     var proxy: String?
+    /// "Tắt màn hình": the display panel stays off (the phone keeps running) until turned on again here.
+    var screenOff: Bool?
     var updatedAt: Date?
 
     static let directory = "/sdcard/PhoneFarm"

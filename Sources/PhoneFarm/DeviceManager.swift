@@ -39,6 +39,13 @@ final class DeviceManager: ObservableObject {
     /// When each phone's network and exit IP were last checked during a Threads run (every 15 minutes).
     private var lastNetworkCheck: [String: Date] = [:]
     private var identitiesChecked: Set<String> = []
+    /// Phones whose display panel is kept off ("Tắt màn hình"), from each phone's identity file.
+    @Published private(set) var screenOff: Set<String> = []
+    @Published private(set) var screenBusy: Set<String> = []
+    @Published private(set) var screenErrors: [String: String] = [:]
+    /// When the panel was last turned off and under which profile, to turn it off again after a switch.
+    private var screenApplied: [String: (at: Date, user: Int?)] = [:]
+    nonisolated static let screenReapplyInterval: TimeInterval = 30
 
     enum TetherState: Equatable {
         case starting
@@ -200,6 +207,7 @@ final class DeviceManager: ObservableObject {
             checkIdentities()
             adbError = nil
             pollROMProfiles()
+            keepScreensOff(adb: adb)
             cleanSubmittedPhotos(adb: adb)
         } catch {
             adbError = error.localizedDescription
@@ -469,6 +477,55 @@ final class DeviceManager: ObservableObject {
         } else {
             identities.removeValue(forKey: device.id)
         }
+        // A phone that comes back (USB, reboot) gets its panel turned off again at once.
+        if identities[device.id]?.screenOff == true { screenOff.insert(device.id) } else { screenOff.remove(device.id) }
+        screenApplied.removeValue(forKey: device.id)
+    }
+
+    /// "Tắt màn hình" / "Bật màn hình". The choice is saved on the phone, so it holds through profile switches,
+    /// reboots and another computer; the panel is turned off again whenever Android lights it.
+    func setScreenOff(_ device: AndroidDevice, _ off: Bool) async {
+        guard device.isReady, let adb = ToolPaths.adb(), screenBusy.insert(device.id).inserted else { return }
+        defer { screenBusy.remove(device.id) }
+        do {
+            var identity = await DeviceIdentity.read(adb: adb, serial: device.serial) ?? DeviceIdentity()
+            identity.screenOff = off ? true : nil
+            try await DeviceIdentity.write(identity, adb: adb, serial: device.serial)
+            identities[device.id] = identity
+            if off { screenOff.insert(device.id) } else { screenOff.remove(device.id) }
+            try await ScreenPower.set(on: !off, adb: adb, serial: device.serial)
+            screenErrors.removeValue(forKey: device.id)
+            if off { screenApplied[device.id] = (Date(), romProfiles[device.id]?.activeUser) } else { screenApplied.removeValue(forKey: device.id) }
+            RunLog.info("Màn hình \(device.serial): \(off ? "tắt (máy vẫn chạy)" : "bật")")
+        } catch {
+            screenErrors[device.id] = error.localizedDescription
+            actionError = ActionError(title: "Chưa \(off ? "tắt" : "bật") được màn hình \(displayName(device))", details: error.localizedDescription)
+        }
+    }
+
+    /// Turns the panel off again on phones that should keep it off: right after the active profile changed,
+    /// and every `screenReapplyInterval` seconds otherwise (Android lights it on a switch, wake or scrcpy exit).
+    private func keepScreensOff(adb: URL) {
+        for device in devices where device.isReady && screenOff.contains(device.id) && !screenBusy.contains(device.id)
+            && !romBusy.contains(device.id) && !romChecking.contains(device.id) {
+            let user = romProfiles[device.id]?.activeUser
+            if let last = screenApplied[device.id], last.user == user,
+               Date().timeIntervalSince(last.at) < Self.screenReapplyInterval { continue }
+            // After a switch Android may light the panel once more as the new profile comes up: look again in 10 s.
+            let switched = screenApplied[device.id].map { $0.user != user } ?? false
+            screenApplied[device.id] = (switched ? Date().addingTimeInterval(10 - Self.screenReapplyInterval) : Date(), user)
+            screenBusy.insert(device.id)
+            Task {
+                defer { screenBusy.remove(device.id) }
+                do {
+                    try await ScreenPower.set(on: false, adb: adb, serial: device.serial)
+                    screenErrors.removeValue(forKey: device.id)
+                } catch {
+                    if screenErrors[device.id] == nil { ROMDebugLog.record(device.serial, error.localizedDescription) }
+                    screenErrors[device.id] = error.localizedDescription
+                }
+            }
+        }
     }
 
     /// Writes name and number to the phone, keeping its proxy.
@@ -515,6 +572,7 @@ final class DeviceManager: ObservableObject {
             Task {
                 let result = await command.result(outputLimit: 32_768)
                 sessions.removeValue(forKey: device.id)
+                screenApplied.removeValue(forKey: device.id) // scrcpy lights the panel when it ends
                 let wasStopped = stopping.remove(device.id) != nil
                 reportActivity(device, progress: DeviceProgress(message: "Đã đóng scrcpy"))
                 if result.status != 0, !wasStopped {

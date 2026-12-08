@@ -557,6 +557,7 @@ private struct DeviceCard: View {
             Spacer(minLength: 6)
 
             tetherButton
+            panelButton
             screenButton
 
             HStack(spacing: 5) {
@@ -865,6 +866,30 @@ private struct DeviceCard: View {
             return "Lỗi mạng: \(message)" + toggle
         default:
             return "Qua proxy." + toggle
+        }
+    }
+
+    /// Turns the phone's display panel off to save battery while everything keeps running, or back on.
+    /// The choice is kept on the phone and holds through profile switches and reboots.
+    @ViewBuilder
+    private var panelButton: some View {
+        let off = manager.screenOff.contains(device.id)
+        let error = manager.screenErrors[device.id]
+        if manager.screenBusy.contains(device.id) && error == nil && !off {
+            ProgressView().controlSize(.small).frame(width: 18)
+        } else {
+            Button {
+                Task { await manager.setScreenOff(device, !off) }
+            } label: {
+                Image(systemName: off ? "moon.fill" : "moon")
+                    .foregroundStyle(error != nil ? Color.orange : off ? Color.accentColor : Color.secondary)
+            }
+            .buttonStyle(.borderless)
+            .disabled(!device.isReady || manager.screenBusy.contains(device.id))
+            .help((off ? "Màn hình đang tắt để đỡ pin, máy vẫn chạy bình thường; giữ tắt cả khi đổi profile. Bấm để bật lại."
+                       : "Tắt màn hình để đỡ pin: máy vẫn chạy Threads, scrcpy vẫn xem được; giữ tắt cả khi đổi profile hay cắm lại.")
+                  + (error.map { "\n\nLỗi gần nhất: \($0)" } ?? ""))
+            .accessibilityLabel(off ? "Bật màn hình điện thoại" : "Tắt màn hình điện thoại")
         }
     }
 
