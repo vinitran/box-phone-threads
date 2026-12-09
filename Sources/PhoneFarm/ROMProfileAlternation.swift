@@ -240,7 +240,7 @@ enum ROMProfileAlternation {
                 records[target.id]!.health = health
                 save(target)
                 try await close(target)
-                notice(target, "\(target.name) cần xác minh tài khoản nên đã bỏ khỏi luồng chạy: \(error.localizedDescription)")
+                notice(target, "\(target.name) cần xác minh tài khoản nên đã bỏ khỏi luồng chạy và sẽ được xoá: \(error.localizedDescription)")
                 return
             }
             health.failures += 1

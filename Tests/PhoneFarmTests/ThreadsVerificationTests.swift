@@ -48,10 +48,44 @@ final class ThreadsVerificationTests: XCTestCase {
         let text = ThreadsVerification.message(account: "min.anh221", phone: "SM-G960N", profile: "Acc 3 (12)")
         XCTAssertTrue(text.contains("Confirm you're human"))
         XCTAssertTrue(text.contains("@min.anh221 · máy SM-G960N · profile Acc 3 (12)"))
-        XCTAssertTrue(text.contains("Bật lại"))
+        XCTAssertTrue(text.contains("tự xoá"))
+        XCTAssertTrue(ThreadsVerification.deletedMessage(account: "min.anh221", phone: "SM-G960N", profile: "Acc 3 (12)")
+            .contains("Đã xoá profile cần xác minh\n@min.anh221 · máy SM-G960N · profile Acc 3 (12)"))
         XCTAssertFalse(ThreadsVerification.message(account: nil, phone: " ", profile: nil).contains("@"))
         XCTAssertEqual(ThreadsVerificationRequired(account: "min.anh221").localizedDescription,
                        "Threads yêu cầu xác minh tài khoản @min.anh221 (Confirm you're human)")
+    }
+
+    func testWaitingProfileIsDeletedOnlyOnceThePhoneIsOnAnotherProfile() {
+        let a = profile(10), b = profile(12)
+        let pending = ThreadsVerification.Pending(id: b.id, user: 12, name: "P12", account: "min.anh221")
+        // Still the profile in use: Android cannot remove it yet.
+        var plan = ThreadsVerification.plan([pending], profiles: [a, b], activeUser: 12, canDelete: true)
+        XCTAssertEqual(plan.wait, [pending]); XCTAssertTrue(plan.delete.isEmpty)
+        // The rotation switched to A.
+        plan = ThreadsVerification.plan([pending], profiles: [a, b], activeUser: 10, canDelete: true)
+        XCTAssertEqual(plan.delete, [pending])
+        // An engine without profile.delete keeps it waiting.
+        plan = ThreadsVerification.plan([pending], profiles: [a, b], activeUser: 10, canDelete: false)
+        XCTAssertEqual(plan.wait, [pending])
+        // Already gone, or user 12 now holds another profile: never delete that one.
+        plan = ThreadsVerification.plan([pending], profiles: [a], activeUser: 10, canDelete: true)
+        XCTAssertEqual(plan.gone, [pending])
+        let other = ROMProfile(id: "someone-else", userId: 12, name: "Mới",
+                               proxy: .init(type: "http", host: "x.example", port: 1, routing: "enforced", transport: "device", authenticated: true))
+        plan = ThreadsVerification.plan([pending], profiles: [a, other], activeUser: 10, canDelete: true)
+        XCTAssertEqual(plan.gone, [pending]); XCTAssertTrue(plan.delete.isEmpty)
+        // Owner (user 0) is never deleted.
+        let owner = ThreadsVerification.Pending(id: "owner", user: 0, name: "Owner")
+        let ownerProfile = ROMProfile(id: "owner", userId: 0, name: "Owner", proxy: nil)
+        XCTAssertEqual(ThreadsVerification.plan([owner], profiles: [ownerProfile, a], activeUser: 10, canDelete: true).wait, [owner])
+    }
+
+    func testWaitingListSurvivesARestart() {
+        let pending = [ThreadsVerification.Pending(id: "p", user: 12, name: "P12", account: "min.anh221", attempts: 1)]
+        XCTAssertEqual(ThreadsVerification.decode(ThreadsVerification.encode(pending)), pending)
+        XCTAssertEqual(ThreadsVerification.decode(nil), [])
+        XCTAssertEqual(ThreadsVerification.decode("not json"), [])
     }
 
     func testVerificationIsAProfileFailure() {

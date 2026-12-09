@@ -110,7 +110,12 @@ enum AutomaticLaunch {
                     if let list = manager.romProfiles[device.id], manager.romVerified.contains(device.id),
                        manager.romErrors[device.id] == nil, !manager.romNeedsReconcile.contains(device.id) {
                         let targets = list.profiles.filter { request.users.contains($0.userID) }
-                        guard targets.count == request.users.count else { throw AutomaticLaunchRequest.Invalid() }
+                        // A profile deleted after Threads asked to verify it is skipped; the others still run.
+                        let missing = request.users.filter { user in !targets.contains { $0.userID == user } }
+                        if !missing.isEmpty {
+                            RunLog.info("[launch] bỏ qua user không còn trên máy: " + missing.map(String.init).joined(separator: ", "))
+                        }
+                        guard !targets.isEmpty else { throw AutomaticLaunchRequest.Invalid() }
                         _ = try ROMProfileRotation.ordered(targets, startingAt: list.active?.id, minimum: request.turns == nil ? 2 : 1)
                         manager.runRotatingThreads(device, profileIDs: Set(targets.map(\.id)),
                                                   mode: request.turns == nil ? .restWindows : .turns, resetHealth: false,

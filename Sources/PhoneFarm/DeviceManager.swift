@@ -1206,8 +1206,61 @@ final class DeviceManager: ObservableObject {
             DiagnosticLog.record("Threads cần xác minh", reason: error.localizedDescription,
                                  raw: profile.map { "User \($0.userID) · \($0.id)" } ?? "Không rõ profile", serial: device.serial)
         }
+        if let profile, profile.userID > 0 {
+            var pending = verificationDeletions(device.serial)
+            if !pending.contains(where: { $0.id == profile.id }) {
+                pending.append(.init(id: profile.id, user: profile.userID, name: profile.name, account: account))
+                saveVerificationDeletions(device.serial, pending)
+            }
+        }
         RunLog.error("[verify] " + (profile.map { "user \($0.userID): " } ?? "") + error.localizedDescription)
         throw error
+    }
+
+    func verificationDeletions(_ serial: String) -> [ThreadsVerification.Pending] {
+        ThreadsVerification.decode(try? storage?.setting(ThreadsVerification.settingKey(serial: serial)))
+    }
+
+    private func saveVerificationDeletions(_ serial: String, _ pending: [ThreadsVerification.Pending]) {
+        do { try storage?.saveSetting(ThreadsVerification.settingKey(serial: serial), value: ThreadsVerification.encode(pending)) }
+        catch { RunLog.error("[verify] chưa lưu được danh sách profile chờ xoá: \(error.localizedDescription)") }
+    }
+
+    /// Deletes the profiles Threads asked to verify, now that the phone is on another profile. Never fails the
+    /// switch: a refusal is logged and tried again at the next switch, and after `deleteAttempts` Telegram is told.
+    private func deleteProfilesAwaitingVerification(_ device: AndroidDevice, client: ROMProfilesClient) async {
+        let pending = verificationDeletions(device.serial)
+        guard !pending.isEmpty, let list = try? await client.list() else { return }
+        let plan = ThreadsVerification.plan(pending, profiles: list.profiles, activeUser: list.activeUser,
+                                            canDelete: list.capabilities?.contains("profile.delete") == true)
+        var remaining = plan.wait
+        for item in plan.gone { RunLog.info("[verify] user \(item.user) (\(item.name)) không còn trên máy · bỏ khỏi danh sách chờ xoá") }
+        let label = { (item: ThreadsVerification.Pending) in "\(item.name) (\(item.user))" }
+        for var item in plan.delete {
+            updateThreadsActivity(device, progress: DeviceProgress(message: "Đang xoá profile \(label(item)) vì Threads yêu cầu xác minh"))
+            ROMDebugLog.record(device.serial, "xoá profile cần xác minh: user \(item.user) · \(item.id)")
+            do {
+                _ = try await client.call(ROMRequest(operation: "profile.delete", userId: item.user, expectedProfileId: item.id,
+                                                     confirmDeletion: true), timeout: 600)
+                RunLog.info("[verify] đã xoá user \(item.user) (\(item.name))")
+                DiagnosticLog.record("Đã xoá profile cần xác minh", reason: "Threads yêu cầu xác minh tài khoản",
+                                     raw: "User \(item.user) · \(item.id)", serial: device.serial)
+                CommentNotifier.sendAlert(ThreadsVerification.deletedMessage(account: item.account, phone: displayName(device), profile: label(item)),
+                                          topic: ThreadsVerification.topic, serial: device.serial)
+            } catch {
+                item.attempts += 1
+                RunLog.error("[verify] chưa xoá được user \(item.user) (lần \(item.attempts)): \(error.localizedDescription)")
+                if item.attempts >= ThreadsVerification.deleteAttempts {
+                    CommentNotifier.sendAlert(ThreadsVerification.notDeletedMessage(account: item.account, phone: displayName(device),
+                                                                                    profile: label(item), reason: error.localizedDescription),
+                                              topic: ThreadsVerification.topic, serial: device.serial)
+                } else {
+                    remaining.append(item)
+                }
+            }
+        }
+        saveVerificationDeletions(device.serial, remaining)
+        if let list = try? await client.list() { romProfiles[device.id] = list }
     }
 
     func close(_ device: AndroidDevice) {
@@ -1885,6 +1938,9 @@ extension DeviceManager {
                 _ = try await client.call(ROMRequest(operation: "profile.activate", userId: target.userID, backupCurrent: false,
                                                     expectedProfileId: target.id), timeout: 600)
             }
+            // The phone is now on another profile, so one that Threads asked to verify can be removed (before the
+            // network check, which then covers the profile in use after the deletion).
+            await deleteProfilesAwaitingVerification(device, client: client)
             try await verifyROMNetwork(device, client: client)
             guard romProfiles[device.id]?.active?.id == target.id else { throw ROMError.wrongProfile }
             do {
