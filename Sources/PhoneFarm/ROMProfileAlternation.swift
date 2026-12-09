@@ -28,7 +28,7 @@ enum ROMProfileAlternation {
     struct AllDisabled: LocalizedError, ThreadsLoopStop {
         let reasons: [String]
         var errorDescription: String? {
-            "Mọi profile đã chọn đều bị tắt sau \(ROMProfileSchedule.failuresBeforeDisable) lần lỗi liên tiếp. "
+            "Mọi profile đã chọn đều đã tắt (lỗi \(ROMProfileSchedule.failuresBeforeDisable) lần liên tiếp hoặc cần xác minh tài khoản). "
                 + reasons.joined(separator: " · ")
         }
     }
@@ -231,6 +231,18 @@ enum ROMProfileAlternation {
         func lock(_ target: ROMProfile, _ error: Error) async throws {
             currentID = nil
             var health = records[target.id]!.health
+            if error is ThreadsVerificationRequired {
+                // The account itself is held by Threads: off at once, and not a sign that the phone is failing.
+                health.failures += 1
+                health.disabled = true
+                health.retryAt = nil
+                health.reason = error.localizedDescription
+                records[target.id]!.health = health
+                save(target)
+                try await close(target)
+                notice(target, "\(target.name) cần xác minh tài khoản nên đã bỏ khỏi luồng chạy: \(error.localizedDescription)")
+                return
+            }
             health.failures += 1
             health.reason = error.localizedDescription
             if health.failures >= ROMProfileSchedule.failuresBeforeDisable {

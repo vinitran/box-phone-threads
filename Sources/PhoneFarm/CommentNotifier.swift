@@ -78,6 +78,23 @@ enum CommentNotifier {
         }
     }
 
+    /// Any other message (an account that needs verifying…) to its own topic, in the background like `send`.
+    @discardableResult
+    static func sendAlert(_ text: String, topic: String, serial: String) -> Task<Void, Never>? {
+        guard let key else {
+            ROMDebugLog.record(serial, "Telegram: chưa có khóa gửi thông báo, không gửi được cảnh báo")
+            return nil
+        }
+        return Task.detached(priority: .utility) {
+            let outcome = await deliver(String(text.prefix(4000)), topic: topic, key: key)
+            switch outcome {
+            case .sent: ROMDebugLog.record(serial, "Telegram: đã gửi cảnh báo vào topic \(topic)")
+            case .failed(let reason): ROMDebugLog.record(serial, "Telegram: chưa gửi được cảnh báo · \(reason)")
+            }
+            RunLog.info("Telegram alert: \(outcome)")
+        }
+    }
+
     // MARK: Message
 
     nonisolated static func message(_ comment: Comment) -> String {

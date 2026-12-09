@@ -85,6 +85,8 @@ final class DeviceManager: ObservableObject {
     private var bundlesPreparedAt: Date?
     @Published private(set) var nextThreadsRun: [String: Date] = [:]
     @Published private(set) var activities: [String: Activity] = [:]
+    /// When each "serial/profile" was last reported to Telegram as needing verification.
+    private var verificationReported: [String: Date] = [:]
     @Published private(set) var storageError: String?
     @Published private(set) var savedProxies: [String: PhoneFarmStore.SavedProxy] = [:]
     /// Comments submitted since local midnight, keyed by serial.
@@ -932,15 +934,24 @@ final class DeviceManager: ObservableObject {
         guard left >= 20 else { return }
         let label = browsing.label, issue = browsing.issue
         let postsBefore = browsing.posts, likesBefore = browsing.likes
-        let pass = try await ThreadsAutomation.browse(adb: adb, serial: device.serial, seconds: left,
+        let pass: ThreadsAutomation.BrowsePass
+        do {
+            pass = try await ThreadsAutomation.browse(adb: adb, serial: device.serial, seconds: left,
                                                       likeDelay: browsing.nextLikeAt.timeIntervalSinceNow) { update in
-            let parts = [label, "\(update.step) · đã xem \(postsBefore + update.seen) bài · thả tim \(likesBefore + update.likes)", issue]
-            self.updateThreadsActivity(device, progress: DeviceProgress(message: parts.compactMap { $0 }.joined(separator: " · ")))
+                let parts = [label, "\(update.step) · đã xem \(postsBefore + update.seen) bài · thả tim \(likesBefore + update.likes)", issue]
+                self.updateThreadsActivity(device, progress: DeviceProgress(message: parts.compactMap { $0 }.joined(separator: " · ")))
+            }
+        } catch {
+            if !Task.isCancelled { try await checkThreadsVerification(device, adb: adb) }
+            throw error
         }
         browsing.posts += pass.seen
         browsing.likes += pass.likes
         browsing.nextLikeAt = Date().addingTimeInterval(pass.nextLikeIn)
-        if let problem = pass.issue { throw ThreadsAutomation.BrowseError(errorDescription: problem) }
+        if let problem = pass.issue {
+            try await checkThreadsVerification(device, adb: adb)
+            throw ThreadsAutomation.BrowseError(errorDescription: problem)
+        }
     }
 
     /// `browsing` (profile-rotation runs only) keeps Threads open between comments to scroll the feed and
@@ -985,6 +996,7 @@ final class DeviceManager: ObservableObject {
                     self.updateThreadsActivity(device, progress: DeviceProgress(message: prefix + progress.message,
                                                                                completed: progress.completed, total: progress.total))
                 }
+                if !result.submitted { try await self.checkThreadsVerification(device, adb: adb) }
                 self.recordResult(device, runID: runID, message: prefix + result.message, hasIssue: result.hasIssue)
                 if let link = result.link {
                     RunLog.info("[link] \(link)")
@@ -993,6 +1005,11 @@ final class DeviceManager: ObservableObject {
                 return ThreadsLoop.Round(submitted: result.submitted, readyForNext: result.feedReady, message: result.message,
                                          retryable: !result.mayHavePosted, postConfirmed: result.postConfirmed)
             } catch {
+                var error = error
+                // A round that broke on Threads' "Confirm you're human" screen ends the profile's run instead of retrying.
+                if !Task.isCancelled, !(error is ThreadsVerificationRequired), let adb = ToolPaths.adb() {
+                    do { try await self.checkThreadsVerification(device, adb: adb) } catch let found as ThreadsVerificationRequired { error = found } catch {}
+                }
                 self.recordResult(device, runID: runID, message: prefix + (Task.isCancelled ? "Đã dừng." : error.localizedDescription), hasIssue: true)
                 if Task.isCancelled { throw CancellationError() }
                 throw error
@@ -1153,6 +1170,7 @@ final class DeviceManager: ObservableObject {
         ] + launcher + ["-n", quotedComponent])
         let result = await command.result(timeout: 20)
         if result.status == 0, result.output.split(whereSeparator: \.isNewline).contains("Status: ok") {
+            try await checkThreadsVerification(device, adb: adb)
             return adb
         }
         // `am start -W` can time out on a slow phone even though Threads did open.
@@ -1163,7 +1181,33 @@ final class DeviceManager: ObservableObject {
         guard resumed else {
             throw ThreadsLaunchError(errorDescription: "Android chưa mở được Threads sau 20 giây. Hãy kiểm tra màn hình điện thoại đang bật và không bị khoá.")
         }
+        try await checkThreadsVerification(device, adb: adb)
         return adb
+    }
+
+    /// Throws `ThreadsVerificationRequired` when Threads shows its "Confirm you're human" screen, and tells the
+    /// Telegram topic (once per profile in `ThreadsVerification.repeatSeconds`). Any other screen passes.
+    func checkThreadsVerification(_ device: AndroidDevice, adb: URL) async throws {
+        let dump = await (try? RunningCommand(adb, arguments: ["-s", device.serial, "shell", "dumpsys", "activity", "activities"]))?
+            .result(timeout: 10, outputLimit: 512_000)
+        guard let dump, ThreadsVerification.showsChallenge(dump.output) else { return }
+        let session = (try? ROMRuntime.shared.session(device.serial)) ?? nil
+        let profiles = romProfiles[device.id]
+        let profile = session.flatMap { session in profiles?.profiles.first { $0.id == session.profileID } } ?? profiles?.active
+        let account = session.flatMap { ThreadsAutomation.handle(fromLabel: romThreadsUsername(serial: device.serial, profileID: $0.profileID)) }
+        let error = ThreadsVerificationRequired(account: account)
+        let key = device.serial + "/" + (profile?.id ?? "-")
+        if verificationReported[key].map({ Date().timeIntervalSince($0) >= ThreadsVerification.repeatSeconds }) ?? true {
+            verificationReported[key] = Date()
+            // Only the profile's name and user number: the hand-typed label is often the login e-mail.
+            CommentNotifier.sendAlert(ThreadsVerification.message(account: account, phone: displayName(device),
+                                                                  profile: profile.map { "\($0.name) (\($0.userID))" }),
+                                      topic: ThreadsVerification.topic, serial: device.serial)
+            DiagnosticLog.record("Threads cần xác minh", reason: error.localizedDescription,
+                                 raw: profile.map { "User \($0.userID) · \($0.id)" } ?? "Không rõ profile", serial: device.serial)
+        }
+        RunLog.error("[verify] " + (profile.map { "user \($0.userID): " } ?? "") + error.localizedDescription)
+        throw error
     }
 
     func close(_ device: AndroidDevice) {
@@ -1765,7 +1809,7 @@ extension DeviceManager {
     /// A profile that cannot run (its proxy, its apps, its keyboard) is locked alone; anything about the
     /// phone, the ROM engine or an unknown result stops every profile, as before.
     static func failureScope(_ error: Error) -> ROMProfileSchedule.FailureScope {
-        if error is ProfileNotReady || error is ProfileProxyDown { return .profile }
+        if error is ProfileNotReady || error is ProfileProxyDown || error is ThreadsVerificationRequired { return .profile }
         switch error as? ROMError {
         case .invalidProxy, .proxyRequired, .proxyTestFailed, .duplicateProxy, .proxyAuthentication, .notProtected, .notProtectedBecause, .proxyUnreachable:
             return .profile
