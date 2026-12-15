@@ -25,6 +25,17 @@ final class KeyboardTyper {
     /** Per-comment speed: some replies are typed a little faster or slower than others. */
     private final double sessionPace;
     private final double keyboardWidth;
+    /** Keys left in the current burst, typed at `burstPace`; a new burst picks a new pace. */
+    private int burstLeft;
+    private double burstPace = 1;
+    /** Slowly wandering speed (log scale): a slow key tends to be followed by another slow one. */
+    private double rhythm;
+
+    /** Telex never changes letters for these keys, so a slip onto one and its Delete leave the word as it was. */
+    private static final String SLIP_KEYS = "bcghklmnpqtv";
+    private static final String[] ROWS = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
+    /** Chance of hitting a neighbouring key, per eligible key (about 2% of all letters). */
+    private static final double SLIP_RATE = .05;
 
     private static final class TypingFailure extends Exception {
         final String status;
@@ -113,7 +124,8 @@ final class KeyboardTyper {
         }
     }
 
-    private void typeWord(String word, String keys, boolean progress) throws Exception {
+    /** `slips`: may hit a neighbouring key and delete it; off for a tag, whose suggestion needs the exact text. */
+    private void typeWord(String word, String keys, boolean slips) throws Exception {
         boolean checkCase = true;
         // Telex adds keys beyond the visible letters; a trailing tone key gets a short hesitation.
         boolean toneAtEnd = keys.length() > word.length() && "sfrxjSFRXJ".indexOf(keys.charAt(keys.length() - 1)) >= 0;
@@ -128,7 +140,8 @@ final class KeyboardTyper {
                 if (state.isUppercase() != Character.isUpperCase(key)) tap(keyboard.keys.get("shift"));
                 checkCase = false;
             }
-            key(key, progress);
+            if (slips && index > 0) slip(key);
+            key(key, true);
             if (Character.isUpperCase(key)) checkCase = true;
         }
     }
@@ -150,8 +163,70 @@ final class KeyboardTyper {
         }
         if (early) median *= 1.15;
         if (tone) median *= 1.35;
-        double sample = median * Math.exp(0.33 * random.nextGaussian());
+        median *= drift();
+        // Burst and rhythm add about 0.2 of log spread, so the total stays near the former 0.33 (now ~0.34).
+        double sample = median * Math.exp(0.25 * random.nextGaussian());
         return Math.round(Math.max(minimum * 0.5, Math.min(maximum * 3.0, sample)));
+    }
+
+    /**
+     * Speed changes inside one reply: a run of 4–18 keys shares a pace (0.75–1.15×), and on top of that the
+     * rhythm drifts from key to key instead of each interval being drawn on its own.
+     */
+    private double drift() {
+        if (burstLeft <= 0) {
+            burstLeft = random.nextInt(4, 19);
+            burstPace = random.nextDouble(.75, 1.15);
+        }
+        burstLeft--;
+        rhythm = .8 * rhythm + .12 * random.nextGaussian();
+        return burstPace * Math.exp(rhythm);
+    }
+
+    /**
+     * Now and then the thumb lands on the key next to `next`; the typist notices, deletes it and goes on.
+     * Only between plain consonants, so a slip never hits a Telex tone or vowel key and Delete removes
+     * just that letter. Never in fixed-delay mode.
+     */
+    private void slip(char next) throws Exception {
+        if (minimum == maximum || SLIP_KEYS.indexOf(next) < 0 || random.nextDouble() >= SLIP_RATE) return;
+        StringBuilder near = new StringBuilder();
+        for (String row : ROWS) {
+            int at = row.indexOf(next);
+            if (at < 0) continue;
+            for (int side = at - 1; side <= at + 1; side += 2) {
+                if (side < 0 || side >= row.length()) continue;
+                char key = row.charAt(side);
+                if (SLIP_KEYS.indexOf(key) >= 0 && keyboard.keys.containsKey(String.valueOf(key))) near.append(key);
+            }
+        }
+        Rect delete = keyboard.keys.get("delete");
+        if (near.length() == 0 || delete == null) return;
+        String before = settledText();
+        tap(keyboard.keys.get(String.valueOf(near.charAt(random.nextInt(near.length())))));
+        SystemClock.sleep(random.nextLong(120, 331));
+        tap(delete);
+        SystemClock.sleep(random.nextLong(65, 191));
+        // Typed text is otherwise never compared: if Gboard did anything but remove the slip, stop here
+        // rather than post a changed reply (the caller clears the box).
+        String after = text();
+        for (int attempt = 0; attempt < 5 && !after.equals(before); attempt++) {
+            SystemClock.sleep(80);
+            after = text();
+        }
+        if (!after.equals(before)) throw new TypingFailure("text_changed");
+    }
+
+    /** The box's text once Gboard has applied the last key: two reads 50 ms apart agree. */
+    private String settledText() throws Exception {
+        String text = text();
+        for (int attempt = 0; attempt < 4; attempt++) {
+            SystemClock.sleep(50);
+            String again = text();
+            if (again.equals(text)) return text;
+            text = again;
+        }
+        return text;
     }
 
     /** Log-normal pause scaled by the comment's pace. */
@@ -182,7 +257,7 @@ final class KeyboardTyper {
      * so a reply never goes out with a broken tag.
      */
     private void typeMention(String handle, String keys, String separator) throws Exception {
-        typeWord(keys, keys, true);
+        typeWord(keys, keys, false);
         if (!pickMention(handle)) {
             Rect delete = keyboard.keys.get("delete");
             for (int typed = 0; typed < keys.length() && delete != null; typed++) {
@@ -410,6 +485,7 @@ final class KeyboardTyper {
         float pressure = (float) random.nextDouble(.45, .75);
         long hold = Math.round(Math.max(45, Math.min(160, 85 * Math.exp(.25 * random.nextGaussian()))));
         inject(down, MotionEvent.ACTION_DOWN, x, y, pressure);
+        HumanTouch.moved(x, y);
         try { SystemClock.sleep(hold); }
         finally { inject(down, MotionEvent.ACTION_UP, x, y, 0); }
     }

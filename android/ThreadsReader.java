@@ -278,7 +278,11 @@ public final class ThreadsReader {
             }
             if (editor == null || !editor.refresh()) return false;
             Rect rect = bounds(editor);
-            if (rect.isEmpty() || !tapPoint(automation, rect.centerX(), rect.top + Math.min(rect.height() / 2, 60))) return false;
+            if (rect.isEmpty()) return false;
+            // A tall editor (Edit bio) is tapped on its first lines, where the cursor goes.
+            int half = Math.min(rect.height() / 2, 60);
+            Rect field = new Rect(rect.left, rect.top + half - half / 2, rect.right, rect.top + half + half / 2);
+            if (!tapPoint(automation, field)) return false;
         }
         return keyboardShown(automation);
     }
@@ -599,9 +603,11 @@ public final class ThreadsReader {
             root = threadsRoot(automation);
             if (findLabel(find(root, "navigation_bar_title"), "Gallery", "Thư viện") == null) return outcome("photos_failed");
             int position = index + 1;
-            int x = screen.left + position % 3 * cell + cell / 2;
-            int y = gridTop + position / 3 * cell + cell / 2;
-            if (!tapPoint(automation, x, y)) return outcome("photos_failed");
+            int left = screen.left + position % 3 * cell;
+            int top = gridTop + position / 3 * cell;
+            // Inset so a tap off the centre still lands on the tile, not the gap between tiles.
+            Rect tile = new Rect(left + cell / 8, top + cell / 8, left + cell - cell / 8, top + cell - cell / 8);
+            if (!tapPoint(automation, tile)) return outcome("photos_failed");
             progress("selecting_photos", index + 1, 3);
             SystemClock.sleep(ThreadLocalRandom.current().nextLong(300, 551));
         }
@@ -619,20 +625,9 @@ public final class ThreadsReader {
         return outcome("reply_ready").put("target", postID).put("postID", postID).put("author", author).put("composer", "full");
     }
 
-    private static boolean tapPoint(UiAutomation automation, int x, int y) {
+    private static boolean tapPoint(UiAutomation automation, Rect target) {
         if (cancelled()) return false;
-        long time = SystemClock.uptimeMillis();
-        MotionEvent down = MotionEvent.obtain(time, time, MotionEvent.ACTION_DOWN, x, y, 0);
-        MotionEvent up = MotionEvent.obtain(time, time + 45, MotionEvent.ACTION_UP, x, y, 0);
-        down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-        up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-        try {
-            AccessibilitySession.requireProfile();
-            if (!automation.injectInputEvent(down, true)) return false;
-            SystemClock.sleep(45);
-            AccessibilitySession.requireProfile();
-            return automation.injectInputEvent(up, true);
-        } finally { down.recycle(); up.recycle(); }
+        return HumanTouch.tap(automation, target);
     }
 
     private static JSONObject openReplyGallery(UiAutomation automation, AccessibilityNodeInfo detail) throws JSONException {
@@ -1095,25 +1090,11 @@ public final class ThreadsReader {
     private static boolean press(UiAutomation automation, AccessibilityNodeInfo node) {
         if (cancelled()) return false;
         // Threads' Post buttons are not marked clickable; on Android 10 ACTION_CLICK on them reports
-        // success without posting. Tap the centre like a finger unless the node itself is clickable.
+        // success without posting. Tap it like a finger unless the node itself is clickable.
         if (node.isClickable() && click(node)) return true;
         Rect rect = bounds(node);
         if (!node.isEnabled() || !node.isVisibleToUser() || rect.isEmpty()) return false;
-        long time = SystemClock.uptimeMillis();
-        MotionEvent.PointerProperties finger = new MotionEvent.PointerProperties();
-        finger.id = 0;
-        finger.toolType = MotionEvent.TOOL_TYPE_FINGER;
-        MotionEvent.PointerCoords position = new MotionEvent.PointerCoords();
-        position.x = rect.exactCenterX();
-        position.y = rect.exactCenterY();
-        position.pressure = 1;
-        MotionEvent.PointerProperties[] pointers = {finger};
-        MotionEvent.PointerCoords[] coordinates = {position};
-        if (!touch(automation, time, MotionEvent.ACTION_DOWN, pointers, coordinates)) return false;
-        position.pressure = 0;
-        if (touch(automation, time, MotionEvent.ACTION_UP, pointers, coordinates)) return true;
-        touch(automation, time, MotionEvent.ACTION_CANCEL, pointers, coordinates);
-        return false;
+        return HumanTouch.tap(automation, rect);
     }
 
     private static AccessibilityNodeInfo findLabel(AccessibilityNodeInfo node, String... labels) {
@@ -2329,6 +2310,7 @@ public final class ThreadsReader {
             }
             position.pressure = 0;
             lifted = touch(automation, downTime, MotionEvent.ACTION_UP, pointers, coordinates);
+            if (lifted) HumanTouch.moved(position.x, position.y);
             return lifted;
         } finally {
             if (!lifted) {
