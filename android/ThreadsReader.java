@@ -625,7 +625,10 @@ public final class ThreadsReader {
         return outcome("reply_ready").put("target", postID).put("postID", postID).put("author", author).put("composer", "full");
     }
 
+    /** Taps a spot that does not move by itself (a gallery tile, an editor that is already open). */
     private static boolean tapPoint(UiAutomation automation, Rect target) {
+        if (cancelled()) return false;
+        HumanTouch.approach(target);
         if (cancelled()) return false;
         return HumanTouch.tap(automation, target);
     }
@@ -1093,6 +1096,13 @@ public final class ThreadsReader {
         // success without posting. Tap it like a finger unless the node itself is clickable.
         if (node.isClickable() && click(node)) return true;
         Rect rect = bounds(node);
+        if (!node.isEnabled() || !node.isVisibleToUser() || rect.isEmpty()) return false;
+        // The thumb takes a moment to get there: tap where the control is then, not where it was.
+        HumanTouch.approach(rect);
+        if (cancelled()) return false;
+        AccessibilitySession.requireProfile();
+        if (!node.refresh()) return false;
+        rect = bounds(node);
         if (!node.isEnabled() || !node.isVisibleToUser() || rect.isEmpty()) return false;
         return HumanTouch.tap(automation, rect);
     }

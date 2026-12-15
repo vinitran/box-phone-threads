@@ -7,8 +7,8 @@ import java.util.concurrent.ThreadLocalRandom;
 
 /**
  * A finger tap on a screen control, as a person makes it: the thumb needs time to travel to the target
- * (longer for a far or small target, Fitts' law), lands near the centre rather than on its exact pixel,
- * and stays down for a moment with some pressure.
+ * (longer for a far or small target, Fitts' law, see `approach`), lands near the centre rather than on its
+ * exact pixel, and stays down for a moment with some pressure and a tiny wobble.
  */
 final class HumanTouch {
     /** Where the thumb last touched the screen in this process; NaN before the first touch. */
@@ -23,16 +23,25 @@ final class HumanTouch {
         lastY = y;
     }
 
-    /** Taps inside `target`. False if Android refused an event; the finger is never left down. */
+    /**
+     * Waits while the thumb travels to `target`. Callers read the control's bounds again afterwards and tap
+     * where it is then: a feed still settling after a swipe may have moved it.
+     */
+    static void approach(Rect target) {
+        if (target == null || target.isEmpty()) return;
+        SystemClock.sleep(travel(target.exactCenterX(), target.exactCenterY(),
+            Math.min(target.width(), target.height()), ThreadLocalRandom.current()));
+    }
+
+    /** Taps inside `target` right away. False if Android refused an event; the finger is never left down. */
     static boolean tap(UiAutomation automation, Rect target) {
         if (target == null || target.isEmpty()) return false;
         ThreadLocalRandom random = ThreadLocalRandom.current();
-        // Taps cluster around the centre with a slight downward bias; never closer than 30% of the size to an edge.
+        // Taps cluster around the centre with a slight downward bias; never closer than 20% of the size to an edge.
         double dx = Math.max(-.3, Math.min(.3, .12 * random.nextGaussian()));
         double dy = Math.max(-.3, Math.min(.3, .04 + .1 * random.nextGaussian()));
         float x = target.exactCenterX() + (float) dx * target.width();
         float y = target.exactCenterY() + (float) dy * target.height();
-        SystemClock.sleep(travel(x, y, Math.min(target.width(), target.height()), random));
 
         MotionEvent.PointerProperties finger = new MotionEvent.PointerProperties();
         finger.id = 0;

@@ -34,8 +34,8 @@ final class KeyboardTyper {
     /** Telex never changes letters for these keys, so a slip onto one and its Delete leave the word as it was. */
     private static final String SLIP_KEYS = "bcghklmnpqtv";
     private static final String[] ROWS = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
-    /** Chance of hitting a neighbouring key, per eligible key (about 2% of all letters). */
-    private static final double SLIP_RATE = .05;
+    /** Chance of hitting a neighbouring key, per eligible key (roughly 1 key in 100). */
+    private static final double SLIP_RATE = .08;
 
     private static final class TypingFailure extends Exception {
         final String status;
@@ -140,7 +140,7 @@ final class KeyboardTyper {
                 if (state.isUppercase() != Character.isUpperCase(key)) tap(keyboard.keys.get("shift"));
                 checkCase = false;
             }
-            if (slips && index > 0) slip(key);
+            if (slips && index > 0) slip(keys, index);
             key(key, true);
             if (Character.isUpperCase(key)) checkCase = true;
         }
@@ -184,12 +184,17 @@ final class KeyboardTyper {
     }
 
     /**
-     * Now and then the thumb lands on the key next to `next`; the typist notices, deletes it and goes on.
-     * Only between plain consonants, so a slip never hits a Telex tone or vowel key and Delete removes
-     * just that letter. Never in fixed-delay mode.
+     * Now and then the thumb lands on the key next to `keys[index]`; the typist notices, deletes it and goes on.
+     * Only where this key and every key after it in the word are plain consonants: the slip and its Delete never
+     * touch a Telex tone or vowel key, and no Telex key comes after them that would have to combine with letters
+     * typed before the slip. Never in fixed-delay mode.
      */
-    private void slip(char next) throws Exception {
-        if (minimum == maximum || SLIP_KEYS.indexOf(next) < 0 || random.nextDouble() >= SLIP_RATE) return;
+    private void slip(String keys, int index) throws Exception {
+        if (minimum == maximum || random.nextDouble() >= SLIP_RATE) return;
+        for (int rest = index; rest < keys.length(); rest++) {
+            if (SLIP_KEYS.indexOf(keys.charAt(rest)) < 0) return;
+        }
+        char next = keys.charAt(index);
         StringBuilder near = new StringBuilder();
         for (String row : ROWS) {
             int at = row.indexOf(next);
