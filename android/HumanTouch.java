@@ -51,7 +51,7 @@ final class HumanTouch {
         moved(x, y);
         boolean lifted = false;
         try {
-            SystemClock.sleep(hold);
+            if (!rest(automation, down, pointers, coordinates, hold, random)) return false;
             point.pressure = 0;
             lifted = inject(automation, down, MotionEvent.ACTION_UP, pointers, coordinates);
             return lifted;
@@ -61,6 +61,27 @@ final class HumanTouch {
                 inject(automation, down, MotionEvent.ACTION_CANCEL, pointers, coordinates);
             }
         }
+    }
+
+    /**
+     * Holds the finger down for `hold` ms. A real fingertip is not perfectly still: most taps report one or two
+     * tiny moves (under 2 px, far below the touch slop, so no scroll starts) while the contact flattens.
+     */
+    static boolean rest(UiAutomation automation, long down, MotionEvent.PointerProperties[] pointers,
+                        MotionEvent.PointerCoords[] coordinates, long hold, ThreadLocalRandom random) {
+        int moves = random.nextDouble() < .65 ? random.nextInt(1, 3) : 0;
+        long slice = hold / (moves + 1);
+        MotionEvent.PointerCoords point = coordinates[0];
+        for (int index = 0; index < moves; index++) {
+            SystemClock.sleep(slice);
+            point.x += (float) Math.max(-1.5, Math.min(1.5, .6 * random.nextGaussian()));
+            point.y += (float) Math.max(-1.5, Math.min(1.5, .3 + .6 * random.nextGaussian()));
+            point.pressure = Math.min(1f, point.pressure + (float) random.nextDouble(-.03, .06));
+            point.size = Math.min(.08f, point.size + .003f);
+            if (!inject(automation, down, MotionEvent.ACTION_MOVE, pointers, coordinates)) return false;
+        }
+        SystemClock.sleep(hold - slice * moves);
+        return true;
     }
 
     /**

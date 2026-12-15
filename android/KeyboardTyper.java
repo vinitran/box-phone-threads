@@ -486,7 +486,17 @@ final class KeyboardTyper {
         long hold = Math.round(Math.max(45, Math.min(160, 85 * Math.exp(.25 * random.nextGaussian()))));
         inject(down, MotionEvent.ACTION_DOWN, x, y, pressure);
         HumanTouch.moved(x, y);
-        try { SystemClock.sleep(hold); }
+        try {
+            // Like HumanTouch.rest: sometimes one tiny move while the key is held, well inside the key.
+            if (random.nextDouble() < .5) {
+                long first = hold / 2;
+                SystemClock.sleep(first);
+                x += (float) Math.max(-1.5, Math.min(1.5, .6 * random.nextGaussian()));
+                y += (float) Math.max(-1.5, Math.min(1.5, .3 + .6 * random.nextGaussian()));
+                inject(down, MotionEvent.ACTION_MOVE, x, y, Math.min(1f, pressure + .03f));
+                SystemClock.sleep(hold - first);
+            } else SystemClock.sleep(hold);
+        }
         finally { inject(down, MotionEvent.ACTION_UP, x, y, 0); }
     }
 
