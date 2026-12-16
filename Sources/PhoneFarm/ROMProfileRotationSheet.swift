@@ -24,6 +24,14 @@ struct ROMProfileRotationSheet: View {
         return selected.count >= minimum
             && (try? ROMProfileRotation.ordered(profiles.filter { selected.contains($0.id) }, startingAt: nil, minimum: minimum)) != nil
     }
+    /// Why the Start button is greyed out; nil when it can be pressed.
+    private var blocker: String? {
+        let minimum = mode == .turns ? 1 : 2
+        if selected.count < minimum { return "Chọn ít nhất \(minimum) profile." }
+        if !validSelection { return "Mỗi profile đã chọn cần proxy ép tuyến riêng, không trùng proxy với profile khác." }
+        return manager.rotationStartBlocker(device)
+    }
+    private var checkingPhone: Bool { manager.romBusy.contains(device.id) || manager.romChecking.contains(device.id) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -64,6 +72,18 @@ struct ROMProfileRotationSheet: View {
             Text((mode == .turns ? "Chọn ít nhất 1 profile. " : "Chọn ít nhất 2 profile. ") + "Cài Gboard/Threads/Instagram và đăng nhập tài khoản riêng trước. Mỗi profile cần proxy riêng, kể cả Owner. "
                  + "Profile lỗi proxy, thiếu app hoặc Gboard bị tạm khóa 1 giờ rồi thử lại, lỗi 3 lần liên tiếp thì tắt; các profile khác vẫn chạy. Hai profile khác nhau lỗi liên tiếp, hoặc lỗi của máy, thì dừng cả luồng.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let blocker {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    if checkingPhone { ProgressView().controlSize(.small) }
+                    else { Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange) }
+                    Text(blocker).font(.callout).foregroundStyle(checkingPhone ? Color.secondary : Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else if let error = manager.romErrors[device.id] {
+                // Not a blocker: the run checks each profile itself, but the operator should know what the phone reported.
+                Text("Kiểm tra gần nhất trên điện thoại: \(error)").font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Button("Đóng") { dismiss() }.keyboardShortcut(.cancelAction)
                 Spacer()
@@ -71,7 +91,7 @@ struct ROMProfileRotationSheet: View {
                     manager.runRotatingThreads(device, profileIDs: selected, mode: mode)
                     if manager.runningThreads.contains(device.id) { dismiss() }
                 }.buttonStyle(.borderedProminent)
-                    .disabled(!validSelection || !manager.romCanMutate(device) || manager.romNeedsReconcile.contains(device.id))
+                    .disabled(blocker != nil)
             }
         }.padding(22).frame(width: 590)
         .task {

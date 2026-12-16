@@ -1289,6 +1289,26 @@ extension DeviceManager {
             && !updatingProfile.contains(device.id) && !manualDevices.contains(device.id)
     }
 
+    /// Why a multi-profile run cannot start on this phone right now, in words for the operator (nil when it can).
+    /// Covers every condition of `romCanMutate` plus a pending reconcile, so a greyed-out Start button always says why.
+    func rotationStartBlocker(_ device: AndroidDevice) -> String? {
+        if !device.isReady { return "Điện thoại chưa sẵn sàng (adb: \(device.status)). Kiểm tra cáp USB và USB debugging." }
+        if stoppingThreads.contains(device.id) { return "Đang dừng luồng Threads trên máy này, đợi vài giây." }
+        if waitingToResume.contains(device.id) {
+            let at = nextThreadsRun[device.id].map { " sau khoảng \(max(1, Int(($0.timeIntervalSinceNow / 60).rounded(.up)))) phút" } ?? ""
+            return "Luân phiên trước trên máy này đã dừng vì lỗi và đang chờ tự chạy lại\(at). Muốn chạy ngay với lựa chọn mới: bấm Dừng luân phiên ở thẻ điện thoại rồi mở lại cửa sổ này."
+        }
+        if runningThreads.contains(device.id) { return "Máy này đang chạy Threads. Bấm Dừng ở thẻ điện thoại trước." }
+        if romBusy.contains(device.id) || romChecking.contains(device.id) {
+            return "Đang đọc profile và kiểm tra mạng của profile đang chạy trên điện thoại. Mạng lỗi thì bước này có thể mất 1–2 phút."
+        }
+        if installingAPK.contains(device.id) { return "Đang cài app lên điện thoại, đợi cài xong." }
+        if updatingProfile.contains(device.id) { return "Đang cập nhật thông tin profile, đợi xong." }
+        if manualDevices.contains(device.id) { return "Cửa sổ thao tác Threads bằng tay của máy này đang mở. Đóng cửa sổ đó trước." }
+        if romNeedsReconcile.contains(device.id) { return "Thao tác profile trước chưa rõ kết quả. Mở Profiles của máy, bấm Làm mới rồi thử lại." }
+        return nil
+    }
+
     /// Stops a run because of the phone's state, not the Stop button; a rotation run rests and starts again.
     /// A rotation already waiting to restart keeps waiting (it checks the phone itself before it starts).
     private func stopThreadsByID(_ id: String, reason: String) {
