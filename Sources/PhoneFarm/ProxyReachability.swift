@@ -55,4 +55,37 @@ enum ProxyReachability {
         }
         if let error = problem(httpStatus: outcome.0, exitCode: outcome.1, detail: outcome.2) { throw error }
     }
+
+    /// What curl's exit code says about whether a proxy's port can be reached at all: false when nothing
+    /// answers there (refused, timed out, host not found), true when the proxy answered (any HTTP status,
+    /// 407 included), nil when it connected but failed later and the phone's own check should decide.
+    static func portReachable(exitCode: Int32) -> Bool? {
+        switch exitCode {
+        case 0: return true
+        case 5, 6, 7, 28: return false
+        default: return nil
+        }
+    }
+
+    /// Whether this computer can reach a proxy's host:port, without its login (a live proxy answers 407).
+    /// For a USB-only profile the bridge on this computer is what connects to the proxy, so an unreachable port
+    /// here is a dead proxy, known in seconds instead of after the phone's DNS check times out three times.
+    /// nil when it could not tell.
+    static func portReachable(host: String, port: Int, curl: String = "/usr/bin/curl") async -> Bool? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                let process = Process()
+                let executable = FileManager.default.isExecutableFile(atPath: curl) ? curl : "/usr/bin/env"
+                process.executableURL = URL(fileURLWithPath: executable)
+                process.arguments = (executable == curl ? [] : ["curl"]) + ["-s", "-o", "/dev/null", "--connect-timeout", "6",
+                    "--max-time", "12", "-x", "http://\(host):\(port)", "http://www.google.com/generate_204"]
+                process.standardInput = FileHandle.nullDevice
+                process.standardOutput = FileHandle.nullDevice
+                process.standardError = FileHandle.nullDevice
+                do { try process.run() } catch { return continuation.resume(returning: nil) }
+                process.waitUntilExit()
+                continuation.resume(returning: portReachable(exitCode: process.terminationStatus))
+            }
+        }
+    }
 }

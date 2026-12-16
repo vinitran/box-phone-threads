@@ -1428,6 +1428,19 @@ extension DeviceManager {
             }
             ROMDebugLog.record(serial, "verify: mạng USB (tun0) sẵn sàng")
         }
+        // A USB-only profile reaches its proxy through the bridge on this computer, so a proxy this computer cannot
+        // reach is dead for the phone too: say so in seconds, instead of after three DNS checks of ~35 s each.
+        if active.usesUSB, let host = active.proxy?.host, let port = active.proxy?.port {
+            var reachable = await ProxyReachability.portReachable(host: host, port: port)
+            if reachable == false {
+                try await Task.sleep(for: .seconds(2))
+                reachable = await ProxyReachability.portReachable(host: host, port: port)
+            }
+            if reachable == false {
+                ROMDebugLog.record(serial, "verify: máy tính không kết nối được tới proxy \(host):\(port) (2 lần)")
+                throw ROMError.proxyPortClosed("\(host):\(port)")
+            }
+        }
         let ip: String
         do {
             // Right after the tunnel comes up the first check can still fail; look again before locking Threads.
@@ -1907,7 +1920,8 @@ extension DeviceManager {
     static func failureScope(_ error: Error) -> ROMProfileSchedule.FailureScope {
         if error is ProfileNotReady || error is ProfileProxyDown || error is ThreadsVerificationRequired { return .profile }
         switch error as? ROMError {
-        case .invalidProxy, .proxyRequired, .proxyTestFailed, .duplicateProxy, .proxyAuthentication, .notProtected, .notProtectedBecause, .proxyUnreachable:
+        case .invalidProxy, .proxyRequired, .proxyTestFailed, .duplicateProxy, .proxyAuthentication, .notProtected, .notProtectedBecause, .proxyUnreachable,
+             .proxyPortClosed:
             return .profile
         default: return .device
         }

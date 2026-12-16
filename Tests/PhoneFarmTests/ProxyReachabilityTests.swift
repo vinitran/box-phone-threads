@@ -14,6 +14,23 @@ final class ProxyReachabilityTests: XCTestCase {
         XCTAssertTrue(config.contains("https://www.google.com/generate_204"))
     }
 
+    /// A dead proxy of a USB-only profile is reported in seconds from this computer, before the phone's slow DNS check.
+    func testPortReachabilityFromCurlExitCodes() {
+        XCTAssertEqual(ProxyReachability.portReachable(exitCode: 0), true)      // answered, 407 included
+        XCTAssertEqual(ProxyReachability.portReachable(exitCode: 7), false)     // refused
+        XCTAssertEqual(ProxyReachability.portReachable(exitCode: 28), false)    // nothing answers
+        XCTAssertEqual(ProxyReachability.portReachable(exitCode: 6), false)     // host not found
+        XCTAssertNil(ProxyReachability.portReachable(exitCode: 56))             // connected, failed later: phone decides
+    }
+
+    @MainActor func testClosedLocalPortIsUnreachableAndOnlyLocksThatProfile() async {
+        let reachable = await ProxyReachability.portReachable(host: "127.0.0.1", port: 1)
+        XCTAssertEqual(reachable, false)
+        let error = ROMError.proxyPortClosed("165.101.252.105:3464")
+        XCTAssertEqual(DeviceManager.failureScope(error), .profile)
+        XCTAssertTrue(error.localizedDescription.contains("165.101.252.105:3464"))
+    }
+
     func testOutcomesMapToReasons() {
         XCTAssertNil(ProxyReachability.problem(httpStatus: 204, exitCode: 0))
         XCTAssertEqual(ProxyReachability.problem(httpStatus: 407, exitCode: 0), .proxyAuthentication)

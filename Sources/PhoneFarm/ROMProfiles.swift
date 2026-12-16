@@ -102,7 +102,7 @@ struct ROMProxyConfiguration: Encodable, Sendable {
 }
 
 enum ROMError: LocalizedError, Equatable {
-    case unavailable, busy, resultUnknown, invalidResponse, invalidProxy, proxyRequired, proxyTestFailed, duplicateProxy, proxyAuthentication, failed, switchTimedOut, wrongProfile, notProtected, notProtectedBecause(String), proxyUnreachable, proxyNotWorking(String)
+    case unavailable, busy, resultUnknown, invalidResponse, invalidProxy, proxyRequired, proxyTestFailed, duplicateProxy, proxyAuthentication, failed, switchTimedOut, wrongProfile, notProtected, notProtectedBecause(String), proxyUnreachable, proxyNotWorking(String), proxyPortClosed(String)
     var errorDescription: String? {
         switch self {
         case .unavailable: return "Chưa kết nối được ROM Profiles API v1. Kiểm tra root và engine trên điện thoại."
@@ -121,6 +121,7 @@ enum ROMError: LocalizedError, Equatable {
         case .notProtectedBecause(let reason): return "Chưa xác minh được proxy và chặn mạng giữa các profile (\(reason)). Thao tác Threads đang khóa."
         case .proxyNotWorking(let reason): return "Proxy này không dùng được: \(reason). Chưa lưu gì cho profile; kiểm tra lại proxy rồi thử lại."
         case .proxyUnreachable: return "Proxy của profile này không ra được internet (quá thời gian chờ hoặc bị lỗi). Chưa mở Threads cho profile này."
+        case .proxyPortClosed(let address): return "Máy tính không kết nối được tới proxy \(address) của profile này: proxy đã chết, hết hạn hoặc đổi cổng. Thay proxy khác cho profile này. Chưa mở Threads cho profile này."
         }
     }
 }
