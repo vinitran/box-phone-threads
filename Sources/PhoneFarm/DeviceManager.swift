@@ -1337,6 +1337,29 @@ extension DeviceManager {
         }
     }
 
+    /// Reads the profile list again for a picker, without re-checking the running profile's network: a rotation
+    /// activates and verifies every profile itself before using it, and that check takes minutes on a dead proxy,
+    /// which kept the Start button greyed out. Does a full refresh when nothing was read yet, a reconcile is
+    /// pending, or the phone's running profile changed (its verification no longer holds).
+    func reloadROMProfileList(_ device: AndroidDevice) async {
+        guard let previous = romProfiles[device.id], romDevices.contains(device.id), !romNeedsReconcile.contains(device.id) else {
+            return await refreshROMProfiles(device)
+        }
+        guard romCanMutate(device), let adb = ToolPaths.adb() else { return }
+        romGenerations[device.id, default: 0] += 1
+        romBusy.insert(device.id)
+        var activeChanged = false
+        do {
+            let list = try await ROMProfilesClient(adb: adb, serial: device.serial).list()
+            activeChanged = list.active?.id != previous.active?.id || list.activeUser != previous.activeUser
+            romProfiles[device.id] = list
+        } catch {
+            romErrors[device.id] = error.localizedDescription
+        }
+        romBusy.remove(device.id)
+        if activeChanged { await refreshROMProfiles(device) }
+    }
+
     func refreshROMProfiles(_ device: AndroidDevice) async {
         guard romCanMutate(device), let adb = ToolPaths.adb() else { return }
         if !romDevices.contains(device.id) { await detectROMProfiles(device) }

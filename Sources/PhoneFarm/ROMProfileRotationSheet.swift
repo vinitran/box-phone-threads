@@ -95,8 +95,9 @@ struct ROMProfileRotationSheet: View {
             }
         }.padding(22).frame(width: 590)
         .task {
-            await manager.refreshROMProfiles(device)
-            // The refresh can take a while; a selection made meanwhile stays as it is.
+            // Only the list: the run verifies each profile's network when it switches to it.
+            await manager.reloadROMProfileList(device)
+            // The reload can take a moment; a selection made meanwhile stays as it is.
             guard !chosenByUser else { return }
             let eligible = profiles.filter(\.canRotate)
             let ordered = (try? ROMProfileRotation.ordered(eligible, startingAt: manager.romProfiles[device.id]?.active?.id)) ?? eligible
