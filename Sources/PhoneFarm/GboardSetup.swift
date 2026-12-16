@@ -8,6 +8,8 @@ enum GboardSetup {
         let session = try ROMRuntime.shared.session(serial)
         let user = try await currentUser(adb: adb, serial: serial)
         if let session, session.userID != user { throw ROMError.wrongProfile }
+        // Every flow that types passes here first, so this is where the profile's screen is kept upright.
+        await lockPortrait(adb: adb, serial: serial, user: user)
         let package = AppBundles.gboard.package
         var installed = try await command(["pm", "list", "packages", "--user", String(user), package], adb: adb, serial: serial)
         if !installed.output.contains("package:" + package) {
@@ -102,5 +104,21 @@ enum GboardSetup {
     private static func command(_ args: [String], adb: URL, serial: String) async throws -> CommandResult {
         try Task.checkCancellation()
         return await (try RunningCommand(adb, arguments: ["-s", serial, "shell"] + args)).result(timeout: 30)
+    }
+
+    /// The adb shell command that turns auto-rotate off and the screen upright for one Android user
+    /// (both are per-user settings, so each profile needs its own).
+    nonisolated static func portraitCommand(user: Int) -> [String] {
+        ["settings --user \(user) put system accelerometer_rotation 0 && settings --user \(user) put system user_rotation 0"]
+    }
+
+    /// Locks the profile's screen in portrait. Taps, swipes and Gboard's settings screens assume an upright
+    /// screen; a phone turned on its side mid-run moves every control. Done on every pass (two quick settings
+    /// writes), so a profile someone turned auto-rotate back on for is locked again. A failure here never stops a run.
+    static func lockPortrait(adb: URL, serial: String, user: Int) async {
+        guard let result = try? await command(portraitCommand(user: user), adb: adb, serial: serial), result.status == 0 else {
+            RunLog.info("[rotation] \(serial): chưa khoá được xoay màn hình cho user \(user)")
+            return
+        }
     }
 }

@@ -79,4 +79,10 @@ final class GboardSetupTests: XCTestCase {
         } catch { XCTAssertEqual(error as? ROMError, .wrongProfile) }
         XCTAssertFalse(try log(adb).contains("ime enable"))
     }
+
+    /// Rotation is a per-user setting: each profile's screen is locked upright on its own.
+    func testPortraitLockTargetsTheProfileUser() {
+        XCTAssertEqual(GboardSetup.portraitCommand(user: 13),
+                       ["settings --user 13 put system accelerometer_rotation 0 && settings --user 13 put system user_rotation 0"])
+    }
 }
