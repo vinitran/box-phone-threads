@@ -31,11 +31,9 @@ final class KeyboardTyper {
     /** Slowly wandering speed (log scale): a slow key tends to be followed by another slow one. */
     private double rhythm;
 
-    /** Telex never changes letters for these keys, so a slip onto one and its Delete leave the word as it was. */
-    private static final String SLIP_KEYS = "bcghklmnpqtv";
     private static final String[] ROWS = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
-    /** Chance of hitting a neighbouring key, per eligible key (roughly 1 key in 100). */
-    private static final double SLIP_RATE = .08;
+    /** Chance that the first letter of a lowercase word is mistyped and corrected (about 1 word in 25). */
+    private static final double SLIP_RATE = .04;
 
     private static final class TypingFailure extends Exception {
         final String status;
@@ -135,12 +133,13 @@ final class KeyboardTyper {
                 boolean tone = toneAtEnd && index == keys.length() - 1;
                 SystemClock.sleep(keyInterval(keys.charAt(index - 1), key, index == 1, tone));
             }
+            // Before the Shift check: Gboard may turn auto-capitals back on after the slip's Delete.
+            if (slips && index == 0) slip(key);
             if (Character.isLetter(key) && (checkCase || Character.isUpperCase(key))) {
                 KeyboardReader.Layout state = KeyboardReader.layout(automation);
                 if (state.isUppercase() != Character.isUpperCase(key)) tap(keyboard.keys.get("shift"));
                 checkCase = false;
             }
-            if (slips && index > 0) slip(keys, index);
             key(key, true);
             if (Character.isUpperCase(key)) checkCase = true;
         }
@@ -184,25 +183,22 @@ final class KeyboardTyper {
     }
 
     /**
-     * Now and then the thumb lands on the key next to `keys[index]`; the typist notices, deletes it and goes on.
-     * Only where this key and every key after it in the word are plain consonants: the slip and its Delete never
-     * touch a Telex tone or vowel key, and no Telex key comes after them that would have to combine with letters
-     * typed before the slip. Never in fixed-delay mode.
+     * Now and then the thumb lands on the key next to the first letter of a word; the typist notices, deletes it
+     * and types the word. Only on the first letter: Gboard's Telex shows raw keys as soon as the word stops being
+     * a Vietnamese syllable ("khôn" + "h" becomes "khoonh") and Delete then leaves "khoon", not "khôn" (seen on
+     * Gboard 17.1). With nothing composed before the slip, its Delete leaves no word for Telex to spoil.
+     * Lowercase letters only, never in fixed-delay mode.
      */
-    private void slip(String keys, int index) throws Exception {
-        if (minimum == maximum || random.nextDouble() >= SLIP_RATE) return;
-        for (int rest = index; rest < keys.length(); rest++) {
-            if (SLIP_KEYS.indexOf(keys.charAt(rest)) < 0) return;
-        }
-        char next = keys.charAt(index);
+    private void slip(char first) throws Exception {
+        if (minimum == maximum || first < 'a' || first > 'z' || random.nextDouble() >= SLIP_RATE) return;
         StringBuilder near = new StringBuilder();
         for (String row : ROWS) {
-            int at = row.indexOf(next);
+            int at = row.indexOf(first);
             if (at < 0) continue;
             for (int side = at - 1; side <= at + 1; side += 2) {
                 if (side < 0 || side >= row.length()) continue;
                 char key = row.charAt(side);
-                if (SLIP_KEYS.indexOf(key) >= 0 && keyboard.keys.containsKey(String.valueOf(key))) near.append(key);
+                if (keyboard.keys.containsKey(String.valueOf(key))) near.append(key);
             }
         }
         Rect delete = keyboard.keys.get("delete");
