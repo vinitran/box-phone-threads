@@ -373,7 +373,11 @@ enum ThreadsAutomation {
         }
         try ThreadsLoop.checkDeadline(deadline)
         progress(DeviceProgress(message: kind == .promotion ? "AI đang soạn bình luận giới thiệu" : "AI đang soạn trả lời thông thường · không quảng bá"))
-        let decision = try await ThreadsReplyAI.choose(from: candidates, key: key, settings: settings, kind: kind, deadline: deadline) { message in
+        // Mỗi tài khoản (máy + profile ROM) một giọng riêng; 5 bình luận cùng loại gần nhất giúp AI tránh lặp câu chữ.
+        let profileID = (try? ROMRuntime.shared.session(serial)?.profileID) ?? ""
+        let style = ThreadsCommentStyle.Context(seed: serial + ":" + profileID,
+                                                recent: (try? storage.recentCommentTexts(serial: serial, profileID: profileID, kind: kind)) ?? [])
+        let decision = try await ThreadsReplyAI.choose(from: candidates, key: key, settings: settings, kind: kind, style: style, deadline: deadline) { message in
             await progress(DeviceProgress(message: message))
         }
         try ThreadsLoop.checkDeadline(deadline)
@@ -417,6 +421,7 @@ enum ThreadsAutomation {
             interactions.warning = "Bài này đã có lượt bình luận được ghi nhận."
             return interactions
         }
+        try? storage.saveCommentText(serial: serial, profileID: profileID, kind: kind, text: text)
         let status = try await ThreadsComment.send(adb: adb, serial: serial, id: id, text: text,
                                                    stable: true, forward: reply.index > position, kind: kind, deadline: deadline, progress: progress)
         logger.info("Reply result: \(status, privacy: .public)")

@@ -132,6 +132,8 @@ final class PhoneFarmStore {
                     try execute("ALTER TABLE comments ADD COLUMN url TEXT")
                 }
                 try execute("CREATE TABLE IF NOT EXISTS profile_reply_attempts (serial TEXT NOT NULL REFERENCES devices(serial), profile_id TEXT NOT NULL, post_id TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(serial, profile_id, post_id))")
+                // Text of recent AI comments per account, so the next prompt can ask for different wording.
+                try execute("CREATE TABLE IF NOT EXISTS comment_texts (id INTEGER PRIMARY KEY, serial TEXT NOT NULL, profile_id TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL)")
 
                 if version != "4" {
                     // Runs before version 4 only recorded the send in their summary message.
@@ -166,6 +168,11 @@ final class PhoneFarmStore {
             var settings = try JSONDecoder().decode(ThreadsSettings.self, from: Data(value.utf8))
             if settings.replyPrompts == nil {
                 settings.replyPrompts = try ThreadsSettings.bundledPrompts()
+                try saveThreadsSettings(settings)
+            }
+            // A prompt still equal to an old bundled default moves to the new default; an edited prompt is kept.
+            if ThreadsSettings.isLegacyDefaultPrompt(settings.replyPrompt), let fresh = try? ThreadsSettings.bundledDefaultPrompt() {
+                settings.replyPrompt = fresh
                 try saveThreadsSettings(settings)
             }
             // A database copied from another machine keeps that machine's absolute image folder. Use this
@@ -366,6 +373,22 @@ final class PhoneFarmStore {
             UserDefaults.standard.removeObject(forKey: key)
         }
         return Set(try rows("SELECT post_id FROM reply_attempts WHERE serial = ?", [serial]).map { $0[0]! })
+    }
+
+    /// The account's latest AI comments of one kind, oldest first.
+    func recentCommentTexts(serial: String, profileID: String, kind: ThreadsCommentKind, limit: Int = 5) throws -> [String] {
+        try rows("SELECT text FROM comment_texts WHERE serial = ? AND profile_id = ? AND kind = ? ORDER BY id DESC LIMIT ?",
+                 [serial, profileID, kind.rawValue, String(limit)]).compactMap { $0[0] }.reversed()
+    }
+
+    /// Keeps the last 30 comment texts per account and kind.
+    func saveCommentText(serial: String, profileID: String, kind: ThreadsCommentKind, text: String) throws {
+        try transaction {
+            try execute("INSERT INTO comment_texts(serial, profile_id, kind, text, created_at) VALUES(?, ?, ?, ?, ?)",
+                        [serial, profileID, kind.rawValue, text, now])
+            try execute("DELETE FROM comment_texts WHERE serial = ? AND profile_id = ? AND kind = ? AND id NOT IN (SELECT id FROM comment_texts WHERE serial = ? AND profile_id = ? AND kind = ? ORDER BY id DESC LIMIT 30)",
+                        [serial, profileID, kind.rawValue, serial, profileID, kind.rawValue])
+        }
     }
 
     func reserveReply(serial: String, postID: String) throws -> Bool {

@@ -76,7 +76,8 @@ enum ThreadsReplyAI {
     }
 
     static func choose(from posts: [Candidate], key: String, settings: ThreadsSettings,
-                       kind: ThreadsCommentKind = .promotion, deadline: Date? = nil,
+                       kind: ThreadsCommentKind = .promotion, style: ThreadsCommentStyle.Context = .init(),
+                       deadline: Date? = nil,
                        completion: Completion? = nil,
                        onStatus: StatusHandler? = nil) async throws -> Decision {
         try ThreadsLoop.checkDeadline(deadline)
@@ -92,6 +93,8 @@ enum ThreadsReplyAI {
             reply bắt buộc có một bài. Chỉ số like và reply.index phải khác nhau.
             PROMPT TRẢ LỜI DO NGƯỜI DÙNG CẤU HÌNH:
             \(prompt.text)
+
+            \(ThreadsCommentStyle.variation(kind: kind, context: style))
 
             QUY TẮC TÍCH HỢP CỦA ỨNG DỤNG:
             Chỉ trả về JSON like/reply đã nêu, nội dung bình luận nằm trong reply.text.
@@ -178,6 +181,9 @@ enum ThreadsReplyAI {
         logger.info("Using manual reply prompt: \(prompt.name, privacy: .public)")
         let rawText = try await complete(system: """
             \(prompt.text)
+
+            \(ThreadsCommentStyle.variation(kind: .promotion, context: .init(seed: "manual")))
+
             Chỉ trả về nội dung bình luận, tối đa 450 ký tự. Chỉ có văn bản, không đoán ảnh. \
             Chỉ dùng chữ cái, chữ số, dấu tiếng Việt, khoảng trắng, dấu phẩy và dấu chấm để gõ bằng Telex. \
             Không kết thúc bình luận bằng dấu chấm hoặc dấu ba chấm, kể cả khi prompt phía trên yêu cầu. \

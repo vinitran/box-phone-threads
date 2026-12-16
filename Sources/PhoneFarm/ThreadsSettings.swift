@@ -1,3 +1,8 @@
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
 import Foundation
 
 struct ThreadsSettings: Codable, Equatable {
@@ -27,6 +32,22 @@ struct ThreadsSettings: Codable, Equatable {
             return ReplyPrompt(id: name, name: String(format: "Bộ từ %02d", index),
                                text: try String(contentsOf: file, encoding: .utf8))
         }
+    }
+
+    /// SHA-256 of old bundled default prompts (CRLF as LF, outer whitespace trimmed).
+    static let legacyDefaultPromptSHA256: Set<String> = ["a31914989e7829166d0f2e018a7fa9928aa37661fd992601cb89f59bd495496e"]
+
+    static func isLegacyDefaultPrompt(_ text: String) -> Bool {
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return false }
+        let hash = SHA256.hash(data: Data(normalized.utf8)).map { String(format: "%02x", $0) }.joined()
+        return legacyDefaultPromptSHA256.contains(hash)
+    }
+
+    static func bundledDefaultPrompt() throws -> String {
+        guard let resources = AppResources.directory else { throw SettingsError("Không tìm thấy prompt mặc định.") }
+        return try String(contentsOf: resources.appendingPathComponent("ThreadsDefaults/prompt.txt"), encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func pickReplyPrompt() -> ReplyPrompt {
