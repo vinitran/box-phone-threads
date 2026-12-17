@@ -2189,6 +2189,15 @@ public final class ThreadsReader {
             String type = id.substring("feed_post_ufi_".length(), id.length() - "_button".length());
             post.engagement.put(type, label);
             post.controls.put(type, node);
+            // The count Threads shows next to the icon, in the label ("Like, 12") or as the button's text ("12").
+            Integer count = displayedCount(label);
+            if (count == null) count = displayedCount(firstText(node));
+            if (count != null) post.counts.put(type, count);
+        } else if (id.startsWith("feed_post_ufi_") && (id.endsWith("_count") || id.endsWith("_text"))) {
+            String type = id.substring("feed_post_ufi_".length(), id.lastIndexOf('_'));
+            Integer count = displayedCount(firstText(node));
+            if (count == null) count = displayedCount(label);
+            if (count != null && !post.counts.containsKey(type)) post.counts.put(type, count);
         }
         switch (label.toLowerCase(Locale.ROOT)) {
             case "photo preview":
@@ -2201,6 +2210,28 @@ public final class ThreadsReader {
                 break;
         }
         for (int index = 0; index < node.getChildCount(); index++) readRow(node.getChild(index), post);
+    }
+
+    /** "12" → 12, "1,2K" / "1.2K" / "1,2 N" → 1200, "3 Tr" → 3000000, "1.234" → 1234; null when no number shows. */
+    static Integer displayedCount(String value) {
+        if (value == null) return null;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+            .compile("(\\d+(?:[.,]\\d+)*)\\s*(nghìn|ngàn|triệu|tr|k|n|m|b)?(?![\\p{L}])", java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.UNICODE_CASE)
+            .matcher(value);
+        if (!m.find()) return null;
+        String digits = m.group(1);
+        String unit = m.group(2) == null ? "" : m.group(2).toLowerCase(Locale.ROOT);
+        try {
+            if (!unit.isEmpty()) {
+                double base = Double.parseDouble(digits.replace(',', '.'));
+                double mult = unit.equals("m") || unit.equals("tr") || unit.equals("triệu") ? 1e6 : unit.equals("b") ? 1e9 : 1e3;
+                return (int) Math.min(Integer.MAX_VALUE, Math.round(base * mult));
+            }
+            if (digits.matches("\\d{1,3}([.,]\\d{3})+")) return Integer.parseInt(digits.replaceAll("[.,]", ""));
+            return (int) Math.round(Double.parseDouble(digits.replace(',', '.')));
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
     }
 
     private static String firstText(AccessibilityNodeInfo node) {
@@ -2349,6 +2380,8 @@ public final class ThreadsReader {
         final LinkedHashSet<String> text = new LinkedHashSet<>();
         final LinkedHashSet<String> media = new LinkedHashSet<>();
         final Map<String, String> engagement = new LinkedHashMap<>();
+        /** Numbers shown beside like/reply/repost, when Threads shows them. */
+        final Map<String, Integer> counts = new LinkedHashMap<>();
         final Map<String, AccessibilityNodeInfo> controls = new LinkedHashMap<>();
         AccessibilityNodeInfo body;
         /** Threads' "Your thread failed to upload." under this post: it never reached Threads' servers. */
@@ -2378,6 +2411,7 @@ public final class ThreadsReader {
         void merge(Post other) {
             media.addAll(other.media);
             engagement.putAll(other.engagement);
+            counts.putAll(other.counts);
         }
 
         JSONObject json() throws Exception {
@@ -2385,7 +2419,8 @@ public final class ThreadsReader {
                 .put("timeLabel", timeLabel.isEmpty() ? JSONObject.NULL : timeLabel)
                 .put("text", text.isEmpty() ? JSONObject.NULL : String.join("\n", text))
                 .put("mediaTypes", new JSONArray(media))
-                .put("engagement", new JSONObject(engagement));
+                .put("engagement", new JSONObject(engagement))
+                .put("counts", new JSONObject(counts));
         }
     }
 }

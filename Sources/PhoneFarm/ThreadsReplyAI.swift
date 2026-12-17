@@ -62,6 +62,11 @@ enum ThreadsReplyAI {
         let text: String
         let canLike: Bool
         let canReply: Bool
+        /// What the feed showed about the post; left out of the JSON when unknown.
+        var author: String? = nil
+        var ageMinutes: Int? = nil
+        var likes: Int? = nil
+        var replies: Int? = nil
     }
 
     /// True when the text is Vietnamese: at least three letters that only Vietnamese uses (đ, ă, ơ, ư and the
@@ -99,6 +104,7 @@ enum ThreadsReplyAI {
             QUY TẮC TÍCH HỢP CỦA ỨNG DỤNG:
             Chỉ trả về JSON like/reply đã nêu, nội dung bình luận nằm trong reply.text.
             Bình luận tối đa 450 ký tự. Chỉ có văn bản bài viết được cung cấp, không đoán ảnh không nhìn thấy.
+            Mỗi bài có thể kèm author, ageMinutes, likes, replies (thiếu là không rõ). Không bình luận bài mồi hoặc seeding: bài chỉ hỏi giá, xin link, hỏi tên hoặc shop hoặc mua ở đâu của đúng một món đang khoe mà không nêu nhu cầu riêng, bài chỉ ghi ib, tác giả tên kiểu shop, store, sale, order, sỉ hoặc viết như tài khoản bán hàng. Bài xin gợi ý một loại sản phẩm kèm yêu cầu cụ thể là bài thật. Giữa các bài phù hợp, ưu tiên bài có người thật đang tương tác (likes, replies cao hơn).
             Yêu cầu mới nhất của người dùng: KHÔNG emoji, KHÔNG icon, kể cả icon tiền trong prompt cũ.
             Chỉ dùng chữ cái, chữ số, dấu tiếng Việt, khoảng trắng, dấu phẩy và dấu chấm để gõ bằng Telex.
             Không kết thúc bình luận bằng dấu chấm hoặc dấu ba chấm, kể cả khi prompt phía trên yêu cầu.

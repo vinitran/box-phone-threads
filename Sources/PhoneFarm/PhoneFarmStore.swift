@@ -134,6 +134,8 @@ final class PhoneFarmStore {
                 try execute("CREATE TABLE IF NOT EXISTS profile_reply_attempts (serial TEXT NOT NULL REFERENCES devices(serial), profile_id TEXT NOT NULL, post_id TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(serial, profile_id, post_id))")
                 // Text of recent AI comments per account, so the next prompt can ask for different wording.
                 try execute("CREATE TABLE IF NOT EXISTS comment_texts (id INTEGER PRIMARY KEY, serial TEXT NOT NULL, profile_id TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL)")
+                // Threads authors one of the farm's accounts commented on, or caught posting bait; shared by every phone.
+                try execute("CREATE TABLE IF NOT EXISTS thread_authors (author TEXT PRIMARY KEY, commented_at REAL, bait_at REAL, reason TEXT, serial TEXT, updated_at REAL NOT NULL)")
 
                 if version != "4" {
                     // Runs before version 4 only recorded the send in their summary message.
@@ -389,6 +391,33 @@ final class PhoneFarmStore {
             try execute("DELETE FROM comment_texts WHERE serial = ? AND profile_id = ? AND kind = ? AND id NOT IN (SELECT id FROM comment_texts WHERE serial = ? AND profile_id = ? AND kind = ? ORDER BY id DESC LIMIT 30)",
                         [serial, profileID, kind.rawValue, serial, profileID, kind.rawValue])
         }
+    }
+
+    /// Every author marked in the last 30 days (older marks are deleted), for ThreadsPostQuality.screen.
+    func threadAuthorMemory(now: Date = Date()) throws -> [String: ThreadsPostQuality.AuthorMark] {
+        try execute("DELETE FROM thread_authors WHERE updated_at < ?", [String(now.timeIntervalSince1970 - ThreadsPostQuality.baitBlock)])
+        var memory: [String: ThreadsPostQuality.AuthorMark] = [:]
+        for row in try rows("SELECT author, commented_at, bait_at FROM thread_authors") {
+            guard let author = row[0] else { continue }
+            let date = { (value: String?) -> Date? in
+                guard let seconds = value.flatMap(Double.init), seconds > 0 else { return nil }
+                return Date(timeIntervalSince1970: seconds)
+            }
+            memory[author] = .init(commentedAt: date(row[1]), baitAt: date(row[2]))
+        }
+        return memory
+    }
+
+    /// Marks an author as just commented on by `serial`, or as posting bait (blocked for 30 days).
+    func rememberThreadAuthor(_ author: String, bait: Bool, reason: String? = nil, serial: String, at: Date = Date()) throws {
+        guard !author.isEmpty else { return }
+        let time = String(at.timeIntervalSince1970)
+        let column = bait ? "bait_at" : "commented_at"
+        try execute("""
+            INSERT INTO thread_authors(author, \(column), reason, serial, updated_at) VALUES(?, ?, ?, ?, ?)
+            ON CONFLICT(author) DO UPDATE SET \(column) = MAX(COALESCE(\(column), 0), excluded.\(column)),
+                reason = COALESCE(excluded.reason, reason), serial = excluded.serial, updated_at = MAX(updated_at, excluded.updated_at)
+            """, [author, time, reason, serial, time])
     }
 
     func reserveReply(serial: String, postID: String) throws -> Bool {

@@ -9,6 +9,11 @@ enum ThreadsAutomation {
         let stableID: String
         let text: String?
         let engagement: [String: String]
+        var author: String?
+        var timeLabel: String?
+        var mediaTypes: [String]?
+        /// Numbers shown beside like/reply ("like": 12), when the reader could see them.
+        var counts: [String: Int]?
     }
 
     private struct Feed: Decodable {
@@ -357,17 +362,45 @@ enum ThreadsAutomation {
         let storage = try PhoneFarmStore.shared.get()
         let attempted = try storage.attemptedReplies(serial: serial)
         let counts = Dictionary(grouping: feed.posts, by: \.stableID)
+        let readable = feed.posts.filter { post in
+            guard counts[post.stableID]?.count == 1, let text = post.text, !text.isEmpty else { return false }
+            return ThreadsReplyAI.isVietnamese(text)
+        }
+        // Threads shows no number for 0, so once this feed shows any count, a missing one means 0.
+        let countsShown = feed.posts.contains { $0.counts?["like"] != nil || $0.counts?["reply"] != nil }
+        let signals = { (post: Post) in
+            ThreadsPostQuality.Signals(likes: countsShown ? post.counts?["like"] ?? 0 : nil,
+                                       replies: countsShown ? post.counts?["reply"] ?? 0 : nil,
+                                       ageMinutes: ThreadsPostQuality.ageMinutes(post.timeLabel))
+        }
+        // Screen before the AI: bait and seeding posts, authors to avoid and, for promotions, posts nobody engages with.
+        let screened = ThreadsPostQuality.screen(readable.map { post in
+            ThreadsPostQuality.Post(key: post.stableID, author: post.author ?? "", text: post.text ?? "",
+                                    hasMedia: !(post.mediaTypes ?? []).isEmpty, signals: signals(post))
+        }, promotion: kind == .promotion, memory: (try? storage.threadAuthorMemory()) ?? [:])
+        for author in screened.baitAuthors {
+            try? storage.rememberThreadAuthor(author, bait: true, reason: "bait", serial: serial)
+        }
+        if !screened.dropped.isEmpty {
+            logger.info("Screened out \(screened.dropped.count) of \(readable.count) posts: \(screened.summary, privacy: .public)")
+            progress(DeviceProgress(message: "Lọc trước AI: bỏ \(screened.dropped.count)/\(readable.count) bài (\(screened.summary))"))
+        }
         let candidates = feed.posts.enumerated().compactMap { index, post -> ThreadsReplyAI.Candidate? in
             guard counts[post.stableID]?.count == 1, let text = post.text, !text.isEmpty,
                   ThreadsReplyAI.isVietnamese(text) else { return nil }
+            let dropped = screened.dropped[post.stableID]
             let label = post.engagement["like"]?.lowercased() ?? ""
-            let canLike = label.hasPrefix("like") || label.hasPrefix("thích")
-            let canReply = post.engagement["reply"] != nil && !attempted.contains(post.stableID)
+            let canLike = (label.hasPrefix("like") || label.hasPrefix("thích")) && dropped?.blocksLike != true
+            let canReply = post.engagement["reply"] != nil && !attempted.contains(post.stableID) && dropped == nil
             guard canLike || canReply else { return nil }
-            return .init(index: index + 1, text: text, canLike: canLike, canReply: canReply)
+            let facts = signals(post)
+            return .init(index: index + 1, text: text, canLike: canLike, canReply: canReply,
+                         author: post.author, ageMinutes: facts.ageMinutes, likes: facts.likes, replies: facts.replies)
         }
         guard candidates.contains(where: \.canReply) else {
-            interactions.warning = "Chưa có bài tiếng Việt mới đủ nội dung để bình luận."
+            interactions.warning = screened.dropped.isEmpty
+                ? "Chưa có bài tiếng Việt mới đủ nội dung để bình luận."
+                : "Chưa có bài phù hợp sau khi lọc: \(screened.summary)."
             interactions.needsNewPosts = true
             return interactions
         }
@@ -425,6 +458,10 @@ enum ThreadsAutomation {
         let status = try await ThreadsComment.send(adb: adb, serial: serial, id: id, text: text,
                                                    stable: true, forward: reply.index > position, kind: kind, deadline: deadline, progress: progress)
         logger.info("Reply result: \(status, privacy: .public)")
+        if status == "reply_submitted" || status == "post_unconfirmed", let author = feed.posts[reply.index - 1].author {
+            // No account of the farm comments this author again for 3 days.
+            try? storage.rememberThreadAuthor(author, bait: false, serial: serial)
+        }
         switch status {
         case "reply_submitted":
             interactions.replies += 1
